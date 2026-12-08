@@ -22,6 +22,7 @@ and settings in ~/.config/chrono/config.json.
 
 import argparse
 import contextlib
+import ctypes
 import datetime as dt
 import errno
 import fcntl
@@ -40,7 +41,7 @@ import time
 import unicodedata
 import urllib.parse
 
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 HOME = os.path.expanduser("~")
 XDG_CONFIG = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
 XDG_STATE = os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state")
@@ -1197,6 +1198,37 @@ def timer_state(timer):
     return {"enabled": enabled, "active": active}
 
 
+def snapshots_uuid(subvol):
+    """The btrfs UUID of the .snapshots subvolume snapper made for a config.
+    It is new every time a config is created, so it tells the config this
+    installation created from one that took the same name later."""
+    res = run(["sudo", "btrfs", "subvolume", "show", os.path.join(subvol, ".snapshots")], timeout=30)
+    if res.returncode != 0:
+        return None
+    for line in res.stdout.splitlines():
+        key, _, value = line.strip().partition(":")
+        if key.strip() == "UUID" and value.strip() not in ("", "-"):
+            return value.strip()
+    return None
+
+
+def verify_local_config(record, configs):
+    """Raise unless the snapper config called LOCAL_CONFIG is the very one this
+    installation created: same name, same subvolume, and the same .snapshots
+    subvolume as when it was created. Called before every change to it."""
+    subvol = record.get("subvolume") or ""
+    current = dict(configs).get(LOCAL_CONFIG)
+    if (record.get("config") != LOCAL_CONFIG or current is None or not subvol
+            or not record.get("snapshotsUuid") or current.rstrip("/") != subvol.rstrip("/")
+            or snapshots_uuid(subvol) != record["snapshotsUuid"]):
+        raise RuntimeError(msg("cli.error.snapperNotOurs", LOCAL_CONFIG))
+
+
+def tidy_record(record):
+    """A record with no config and no timers left to put back is nothing."""
+    return record if record.get("config") or record.get("timers") else {}
+
+
 def local_enable():
     """Set up hourly snapshots of /home. Needs root, so it runs through sudo
     and is meant to be run from a terminal. Chrono creates a snapper config of
@@ -1212,12 +1244,21 @@ def local_enable():
     if LOCAL_CONFIG in names:
         if record.get("config") != LOCAL_CONFIG:
             raise RuntimeError(msg("cli.error.snapperConfigTaken", LOCAL_CONFIG))
+        verify_local_config(record, configs)
     else:
         other = next((name for name, path in configs if path.rstrip("/") == subvol.rstrip("/")), None)
         if other:
             raise RuntimeError(msg("cli.error.snapperSubvolTaken", subvol, other))
         run(["sudo", "snapper", "-c", LOCAL_CONFIG, "create-config", subvol], timeout=120, check=True)
-        record = {"config": LOCAL_CONFIG, "subvolume": subvol, "configsBefore": names, "timers": {}}
+        uuid = snapshots_uuid(subvol)
+        if not uuid:
+            # Without it Chrono could never prove the config is its own, so
+            # take back the config this very run created.
+            run(["sudo", "snapper", "-c", LOCAL_CONFIG, "delete-config"], timeout=600)
+            raise RuntimeError(msg("cli.error.snapperNoUuid", subvol))
+        # Timers an earlier disable could not put back keep their first record.
+        record = {"config": LOCAL_CONFIG, "subvolume": subvol, "snapshotsUuid": uuid,
+                  "configsBefore": names, "timers": record.get("timers") or {}}
         save_local_record(record)
     settings = dict(LOCAL_SETTINGS, ALLOW_USERS=user)
     run(["sudo", "snapper", "-c", LOCAL_CONFIG, "set-config"] + ["%s=%s" % kv for kv in settings.items()], timeout=60, check=True)
@@ -1237,9 +1278,12 @@ def local_enable():
 
 def restore_snapper_timers(record):
     """Put the shared snapper timers back as `chrono local enable` found them,
-    except one that a config set up since then relies on."""
-    if not record.get("timers"):
-        return
+    except one that a config set up since then relies on. A timer whose
+    command fails stays in record["timers"], so a later `chrono local
+    disable` tries it again. Returns the timers that could not be put back."""
+    pending = dict(record.get("timers") or {})
+    if not pending:
+        return []
     before = set(record.get("configsBefore") or [])
     newer = [name for name, _ in snapper_configs() if name != LOCAL_CONFIG and name not in before]
 
@@ -1254,13 +1298,20 @@ def restore_snapper_timers(record):
                 return True
         return False
 
-    for timer, prior in (record.get("timers") or {}).items():
-        if relied_on(timer):
-            continue
-        if not prior.get("enabled"):
-            run(["sudo", "systemctl", "disable"] + ([] if prior.get("active") else ["--now"]) + [timer], timeout=60)
-        elif not prior.get("active"):
-            run(["sudo", "systemctl", "stop", timer], timeout=60)
+    failed = []
+    for timer, prior in list(pending.items()):
+        if not relied_on(timer):
+            cmd = None
+            if not prior.get("enabled"):
+                cmd = ["sudo", "systemctl", "disable"] + ([] if prior.get("active") else ["--now"]) + [timer]
+            elif not prior.get("active"):
+                cmd = ["sudo", "systemctl", "stop", timer]
+            if cmd and run(cmd, timeout=60).returncode != 0:
+                failed.append(timer)
+                continue
+        del pending[timer]
+    record["timers"] = pending
+    return failed
 
 
 def local_disable(delete):
@@ -1268,20 +1319,35 @@ def local_disable(delete):
     With delete, also remove the config and every snapshot it took, which puts
     things back as they were before `chrono local enable`; without it, the
     snapshots stay (snapper's limits count snapshots, not days, so nothing
-    would age them out). Only ever touches the config Chrono created."""
+    would age them out). Only ever touches the config this installation
+    created, and checks that it still is that one first."""
     record = load_local_record()
-    if record.get("config") != LOCAL_CONFIG:
-        raise RuntimeError(msg("cli.error.snapperNotOurs", LOCAL_CONFIG))
+    verify_local_config(record, snapper_configs())
     if delete:
         run(["sudo", "snapper", "-c", LOCAL_CONFIG, "delete-config"], timeout=600, check=True)
+        for key in ("config", "subvolume", "snapshotsUuid"):
+            record.pop(key, None)
     else:
         run(["sudo", "snapper", "-c", LOCAL_CONFIG, "set-config", "TIMELINE_CREATE=no"], timeout=60, check=True)
-    restore_snapper_timers(record)
-    if delete:
-        save_local_record({})
-    else:
-        record["timers"] = {}
-        save_local_record(record)
+    save_local_record(tidy_record(record))
+    failed = restore_snapper_timers(record)
+    save_local_record(tidy_record(record))
+    if failed:
+        raise RuntimeError(msg("cli.error.timersNotRestored", ", ".join(failed)))
+
+
+def finish_snapper_timers():
+    """Try again to put back the timers an earlier disable could not. A config
+    the record names that is gone by now is forgotten."""
+    record = load_local_record()
+    configs = snapper_configs()
+    if record.get("config") and LOCAL_CONFIG not in dict(configs):
+        for key in ("config", "subvolume", "snapshotsUuid"):
+            record.pop(key, None)
+    failed = restore_snapper_timers(record)
+    save_local_record(tidy_record(record))
+    if failed:
+        raise RuntimeError(msg("cli.error.timersNotRestored", ", ".join(failed)))
 
 
 def confirm_delete(count):
@@ -1461,7 +1527,61 @@ def put_back(path, trashed):
     return True
 
 
-def restore(cfg, snapshot, live_path, to_dir=None, mode="ask"):
+def fingerprint(path):
+    """What identifies the item at path, to tell whether it is still the one
+    the user saw: None when nothing is there."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    return "%d:%d:%o:%d:%d" % (st.st_dev, st.st_ino, statmod.S_IFMT(st.st_mode), st.st_size, st.st_mtime_ns)
+
+
+AT_FDCWD = -100
+RENAME_NOREPLACE = 1
+
+
+def _renameat2():
+    try:
+        fn = ctypes.CDLL(None, use_errno=True).renameat2
+    except (OSError, AttributeError):
+        return None
+    fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    fn.restype = ctypes.c_int
+    return fn
+
+
+def place_no_replace(src, dst):
+    """Move src to dst in one step that never replaces anything: raises
+    FileExistsError if something is at dst, even if it arrived a moment ago."""
+    fn = _renameat2()
+    if fn is not None:
+        if fn(AT_FDCWD, os.fsencode(src), AT_FDCWD, os.fsencode(dst), RENAME_NOREPLACE) == 0:
+            return
+        err = ctypes.get_errno()
+        if err not in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
+            raise OSError(err, os.strerror(err), dst)
+    # A filesystem without RENAME_NOREPLACE: claim the name first, with an
+    # operation that fails if it is taken.
+    if os.path.isdir(src) and not os.path.islink(src):
+        os.mkdir(dst)
+        try:
+            os.rename(src, dst)  # replaces only the empty folder just made
+        except OSError:
+            with contextlib.suppress(OSError):
+                os.rmdir(dst)
+            raise
+    else:
+        os.link(src, dst, follow_symlinks=False)
+        os.unlink(src)
+
+
+def restore(cfg, snapshot, live_path, to_dir=None, mode="ask", expect=None):
+    """Copy live_path back from a backup. When something is already there,
+    mode says what to do: ask (report the conflict, with the item's
+    fingerprint), keep-both, or replace. A replace only ever trashes the item
+    the user agreed to replace: the one whose fingerprint is expect, or that
+    was there when the restore started."""
     live_path = os.path.abspath(live_path)
     entries, _, status = snapshot_entries(cfg, mount=True)
     entry = next((e for e in entries if e["id"] == snapshot), None)
@@ -1473,21 +1593,28 @@ def restore(cfg, snapshot, live_path, to_dir=None, mode="ask"):
         return {"ok": False, "error": msg("cli.error.notInBackup", os.path.basename(live_path))}, 1
     dest = os.path.join(to_dir, os.path.basename(live_path)) if to_dir else live_path
     label = dt.datetime.fromtimestamp(entry["time"]).strftime("%Y-%m-%d %H.%M")
-    replace = False
+    if mode not in ("ask", "keep-both", "replace"):
+        return {"ok": False, "error": "unknown mode " + mode}, 2
+
+    def conflict(path):
+        return {"ok": False, "conflict": True, "path": path, "isDir": os.path.isdir(path),
+                "fingerprint": fingerprint(path)}, EXIT_CONFLICT
+
+    confirmed = None
     if os.path.lexists(dest):
         if mode == "ask":
-            return {"ok": False, "conflict": True, "path": dest, "isDir": os.path.isdir(dest)}, EXIT_CONFLICT
+            return conflict(dest)
         if mode == "keep-both":
             dest = unique_name(dest, label)
-        elif mode == "replace":
-            replace = True
         else:
-            return {"ok": False, "error": "unknown mode " + mode}, 2
+            confirmed = expect or fingerprint(dest)
+            if fingerprint(dest) != confirmed:
+                return conflict(dest)
     name = os.path.basename(dest)
 
     def failed(error):
         log("restoring %s from %s failed: %s" % (live_path, snapshot, error))
-        notify(msg("cli.notify.restoreFailed.title", name), error, urgency="critical")
+        notify(msg("cli.notify.restoreFailed.title", os.path.basename(dest)), error, urgency="critical")
         return {"ok": False, "error": error}, 1
 
     # Copy into a hidden folder beside the destination, on the same disk, and
@@ -1513,24 +1640,40 @@ def restore(cfg, snapshot, live_path, to_dir=None, mode="ask"):
                 return failed(msg("cli.error.restoreIncomplete", detail))
             return failed(detail)
         trashed = None
-        if replace and os.path.lexists(dest):
+        if confirmed is not None and os.path.lexists(dest):
+            # Only the item the user agreed to replace goes to the trash.
+            if fingerprint(dest) != confirmed:
+                return conflict(dest)
             try:
                 trashed = move_to_trash(dest)
             except OSError as exc:
                 return failed(msg("cli.error.cantTrash", exc.strerror or str(exc)))
             replaced = "trash"
-        try:
-            os.rename(staged, dest)
-        except OSError as exc:
-            reason = exc.strerror or str(exc)
-            if replaced and not put_back(dest, trashed):
-                return failed(msg("cli.error.restoreNotPlaced", reason))
-            return failed(reason)
+        # Never replace what is at dest now: it may have arrived while the
+        # copy was being made.
+        for _ in range(20):
+            try:
+                place_no_replace(staged, dest)
+                break
+            except FileExistsError as exc:
+                if replaced:
+                    return failed(msg("cli.error.restoreNotPlaced", exc.strerror))
+                if mode != "keep-both":
+                    return conflict(dest)
+                dest = unique_name(dest, label)
+            except OSError as exc:
+                reason = exc.strerror or str(exc)
+                if replaced and not put_back(dest, trashed):
+                    return failed(msg("cli.error.restoreNotPlaced", reason))
+                return failed(reason)
+        else:
+            return failed(os.strerror(errno.EEXIST))
     finally:
         with contextlib.suppress(OSError, RuntimeError):
             remove_tree(stage)
     log("restored %s from %s to %s" % (live_path, snapshot, dest))
-    notify(msg("cli.notify.restored.title", name), msg("cli.notify.restored.body", friendly_date(entry["time"])))
+    notify(msg("cli.notify.restored.title", os.path.basename(dest)),
+           msg("cli.notify.restored.body", friendly_date(entry["time"])))
     return {"ok": True, "restored": dest, "replaced": replaced}, 0
 
 
@@ -1763,7 +1906,8 @@ def cmd_versions(args):
 
 
 def cmd_restore(args):
-    result, code = restore(load_config(), args.snapshot, args.path, to_dir=args.to, mode=args.mode)
+    result, code = restore(load_config(), args.snapshot, args.path, to_dir=args.to, mode=args.mode,
+                           expect=args.expect)
     print(json.dumps(result, ensure_ascii=False))
     return code
 
@@ -1905,7 +2049,16 @@ def cmd_local(args):
         print(msg("cli.local.on"))
     elif args.action == "disable":
         if not local_subvolume():
-            print(msg("cli.local.notOn"))
+            if not load_local_record().get("timers"):
+                print(msg("cli.local.notOn"))
+                return 0
+            # The config is gone, but an earlier disable left timers to put back.
+            try:
+                finish_snapper_timers()
+            except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+                print(msg("cli.local.disableFailed", exc), file=sys.stderr)
+                return 1
+            print(msg("cli.local.timersRestored"))
             return 0
         if not owns_local_config():
             print(msg("cli.local.disableFailed", msg("cli.error.snapperNotOurs", LOCAL_CONFIG)), file=sys.stderr)
@@ -1996,6 +2149,7 @@ def main(argv=None):
     p.add_argument("--to", help=msg("cli.help.restoreTo"))
     p.add_argument("--mode", choices=["ask", "keep-both", "replace"], default="ask",
                    help=msg("cli.help.restoreMode"))
+    p.add_argument("--expect", metavar="FINGERPRINT", help=msg("cli.help.restoreExpect"))
     p.set_defaults(func=cmd_restore)
 
     p = sub.add_parser("disks", help=msg("cli.help.disks"))

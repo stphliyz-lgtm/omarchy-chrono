@@ -7,7 +7,9 @@ CHRONO_* environment variables, so nothing touches the real setup.
 """
 
 import atexit
+import contextlib
 import datetime as dt
+import io
 import importlib.machinery
 import importlib.util
 import json
@@ -353,6 +355,82 @@ class RestoreTests(EngineTestCase):
         self.assertEqual(read(os.path.join(trashed, "new.txt")), "new")
         self.assertEqual(self.leftovers(self.home), [])
 
+    # Something changes at the destination while the copy is being made: the
+    # engine runs in this process, and `arrive` runs as soon as rsync is done.
+
+    def restore_racing(self, name, path, arrive, **kw):
+        saved = {k: getattr(engine, k) for k in ("run", "notify", "HOSTNAME", "HOME")}
+        real_run = engine.run
+
+        def run(cmd, timeout=30, check=False):
+            res = real_run(cmd, timeout=timeout, check=check)
+            if cmd[0] == "rsync":
+                arrive()
+            return res
+
+        engine.run, engine.notify, engine.HOSTNAME, engine.HOME = run, lambda *a, **k: None, "testbox", self.home
+        os.environ.update(CHRONO_NO_GIO="1", CHRONO_NO_LOCAL="1")
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                return engine.restore(self.config(), name, path, **kw)
+        finally:
+            for k, v in saved.items():
+                setattr(engine, k, v)
+            for k in ("CHRONO_NO_GIO", "CHRONO_NO_LOCAL"):
+                os.environ.pop(k, None)
+
+    def trash_is_empty(self):
+        files = os.path.join(self.home, ".local/share/Trash/files")
+        return not os.path.isdir(files) or os.listdir(files) == []
+
+    def test_ask_never_overwrites_what_arrives_during_the_restore(self):
+        name = self.backup()
+        path = os.path.join(self.home, "Documents/notes.md")
+        os.unlink(path)
+        out, code = self.restore_racing(name, path, lambda: self.write("Documents/notes.md", "written meanwhile"))
+        self.assertEqual(code, engine.EXIT_CONFLICT)
+        self.assertTrue(out["conflict"])
+        self.assertEqual(out["fingerprint"], engine.fingerprint(path))
+        self.assertEqual(read(path), "written meanwhile")
+        self.assertEqual(self.leftovers(os.path.dirname(path)), [])
+
+    def test_keep_both_takes_another_name_when_one_is_taken_meanwhile(self):
+        name = self.backup()
+        path = self.write("Documents/report.txt", "rewritten")
+        label = dt.datetime.fromtimestamp(engine.snap_time(name)).strftime("%Y-%m-%d %H.%M")
+        taken = engine.unique_name(path, label)
+        out, code = self.restore_racing(name, path, lambda: self.write("Documents/" + os.path.basename(taken), "mine"),
+                                        mode="keep-both")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn(out["restored"], (path, taken))
+        self.assertEqual(read(out["restored"]), "first draft")
+        self.assertEqual(read(taken), "mine")
+        self.assertEqual(read(path), "rewritten")
+
+    def test_replace_leaves_an_item_that_changed_during_the_restore(self):
+        name = self.backup()
+        path = self.write("Documents/report.txt", "rewritten")
+        out, code = self.restore_racing(name, path, lambda: self.write("Documents/report.txt", "edited meanwhile"),
+                                        mode="replace")
+        self.assertEqual(code, engine.EXIT_CONFLICT)
+        self.assertEqual(read(path), "edited meanwhile")
+        self.assertTrue(self.trash_is_empty())
+
+    def test_replace_leaves_an_item_that_changed_since_it_was_confirmed(self):
+        name = self.backup()
+        path = self.write("Documents/report.txt", "rewritten")
+        seen = json.loads(self.chrono("restore", name, path, check=False).stdout)["fingerprint"]
+        self.write("Documents/report.txt", "edited after the question")
+        res = self.chrono("restore", name, path, "--mode", "replace", "--expect", seen, check=False)
+        self.assertEqual(res.returncode, engine.EXIT_CONFLICT)
+        self.assertEqual(read(path), "edited after the question")
+        self.assertTrue(self.trash_is_empty())
+        # Confirming what is there now replaces it.
+        now = json.loads(res.stdout)["fingerprint"]
+        out = json.loads(self.chrono("restore", name, path, "--mode", "replace", "--expect", now).stdout)
+        self.assertTrue(out["ok"])
+        self.assertEqual(read(path), "first draft")
+
     def test_restore_folder_elsewhere(self):
         name = self.backup()
         target = os.path.join(self.tmp, "restored")
@@ -421,6 +499,51 @@ class TrashTests(unittest.TestCase):
         self.assertFalse(engine.put_back(path, None))
 
 
+class PlaceTests(unittest.TestCase):
+    """Putting a restored copy in place without ever replacing anything,
+    with renameat2 and on filesystems without it."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="chrono-place-")
+        self.saved = engine._renameat2
+
+    def tearDown(self):
+        engine._renameat2 = self.saved
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def check(self):
+        src = os.path.join(self.tmp, "src.txt")
+        dst = os.path.join(self.tmp, "dst.txt")
+        with open(src, "w") as f:
+            f.write("restored")
+        with open(dst, "w") as f:
+            f.write("theirs")
+        with self.assertRaises(FileExistsError):
+            engine.place_no_replace(src, dst)
+        self.assertEqual((read(src), read(dst)), ("restored", "theirs"))
+        os.unlink(dst)
+        engine.place_no_replace(src, dst)
+        self.assertEqual(read(dst), "restored")
+        self.assertFalse(os.path.exists(src))
+
+        folder = os.path.join(self.tmp, "folder")
+        os.makedirs(os.path.join(folder, "inside"))
+        taken = os.path.join(self.tmp, "taken")
+        os.mkdir(taken)  # even an empty folder is never replaced
+        with self.assertRaises(FileExistsError):
+            engine.place_no_replace(folder, taken)
+        engine.place_no_replace(folder, os.path.join(self.tmp, "free"))
+        self.assertTrue(os.path.isdir(os.path.join(self.tmp, "free", "inside")))
+
+    def test_with_renameat2(self):
+        self.assertIsNotNone(engine._renameat2())
+        self.check()
+
+    def test_without_renameat2(self):
+        engine._renameat2 = lambda: None
+        self.check()
+
+
 class LocalSnapshotTests(unittest.TestCase):
     """snapper's JSON, as `snapper --jsonout -c home list` prints it."""
 
@@ -474,9 +597,18 @@ class LocalSnapperTests(unittest.TestCase):
         self.settings = {"root": {"TIMELINE_CREATE": "no", "NUMBER_CLEANUP": "yes"}}
         self.timers = {"snapper-timeline.timer": ("disabled", "inactive"),
                        "snapper-cleanup.timer": ("enabled", "active")}
+        # The btrfs UUID of each .snapshots subvolume; create-config makes a new one.
+        self.uuids = {}
+        self.next_uuid = "uuid-1"
+        self.failing = set()
 
         def fake_run(cmd, timeout=30, check=False):
             self.calls.append(cmd)
+            line = " ".join(cmd[1:] if cmd[0] == "sudo" else cmd)
+            if line in self.failing:
+                if check:
+                    raise RuntimeError(line + " failed")
+                return subprocess.CompletedProcess(cmd, 1, "", "failed")
             out = ""
             if cmd[-1] == "list-configs":
                 out = "config,subvolume\n" + "".join("%s,%s\n" % c for c in self.configs)
@@ -486,6 +618,12 @@ class LocalSnapperTests(unittest.TestCase):
                 out = self.timers[cmd[-1]][0] + "\n"
             elif cmd[:2] == ["systemctl", "is-active"]:
                 out = self.timers[cmd[-1]][1] + "\n"
+            elif cmd[-2] == "create-config" and self.next_uuid:
+                self.uuids[os.path.join(cmd[-1], ".snapshots")] = self.next_uuid
+            elif cmd[1:4] == ["btrfs", "subvolume", "show"]:
+                if cmd[-1] not in self.uuids:
+                    return subprocess.CompletedProcess(cmd, 1, "", "not a subvolume")
+                out = "Name: \t.snapshots\nUUID: \t%s\nParent UUID: \t-\n" % self.uuids[cmd[-1]]
             return subprocess.CompletedProcess(cmd, 0, out, "")
 
         engine.run = fake_run
@@ -506,15 +644,54 @@ class LocalSnapperTests(unittest.TestCase):
         """The commands that change something, without sudo."""
         looks = (["systemctl", "is-enabled"], ["systemctl", "is-active"])
         return [" ".join(c[1:]) if c[0] == "sudo" else " ".join(c) for c in self.calls
-                if c[-1] not in ("list-configs", "get-config") and c[:2] not in looks]
+                if c[-1] not in ("list-configs", "get-config") and c[:2] not in looks
+                and c[1:4] != ["btrfs", "subvolume", "show"]]
 
     def set_up_by_chrono(self, timers=None, before=("root",)):
         """As `chrono local enable` leaves things: its own config, recorded."""
         if timers is None:
             timers = {"snapper-timeline.timer": {"enabled": False, "active": False}}
-        engine.save_local_record({"config": "home", "subvolume": "/home", "configsBefore": list(before),
-                                  "timers": timers})
+        engine.save_local_record({"config": "home", "subvolume": "/home", "snapshotsUuid": "uuid-1",
+                                  "configsBefore": list(before), "timers": timers})
         self.configs.append(("home", "/home"))
+        self.uuids["/home/.snapshots"] = "uuid-1"
+
+    def test_refuses_a_config_made_again_under_the_same_name(self):
+        self.set_up_by_chrono()
+        self.uuids["/home/.snapshots"] = "uuid-2"  # deleted and created again by something else
+        self.answer = True
+        self.assertEqual(engine.main(["local", "disable", "--delete"]), 1)
+        self.assertEqual(self.commands(), [])
+        self.assertEqual(engine.main(["local", "enable"]), 1)
+        self.assertEqual(self.commands(), [])
+
+    def test_refuses_a_config_now_on_another_subvolume(self):
+        self.set_up_by_chrono()
+        self.configs[-1] = ("home", "/srv")
+        self.assertEqual(engine.main(["local", "disable", "--delete"]), 1)
+        self.assertEqual(self.commands(), [])
+
+    def test_enable_takes_back_a_config_it_cannot_identify(self):
+        self.next_uuid = None  # no .snapshots subvolume to read an ID from
+        self.assertEqual(engine.main(["local", "enable"]), 1)
+        self.assertEqual(self.commands(), ["snapper -c home create-config /home", "snapper -c home delete-config"])
+        self.assertEqual(engine.load_local_record(), {})
+
+    def test_a_timer_that_fails_stays_recorded_until_it_is_put_back(self):
+        self.set_up_by_chrono()
+        self.failing.add("systemctl disable --now snapper-timeline.timer")
+        self.assertEqual(engine.main(["local", "disable", "--delete"]), 1)
+        self.assertIn("snapper -c home delete-config", self.commands())
+        record = engine.load_local_record()
+        self.assertNotIn("config", record)
+        self.assertEqual(record["timers"], {"snapper-timeline.timer": {"enabled": False, "active": False}})
+        # The config is gone; turning local snapshots off again finishes the job.
+        self.failing.clear()
+        self.calls.clear()
+        engine.local_subvolume = lambda: None
+        self.assertEqual(engine.main(["local", "disable"]), 0)
+        self.assertEqual(self.commands(), ["systemctl disable --now snapper-timeline.timer"])
+        self.assertEqual(engine.load_local_record(), {})
 
     def test_enable_makes_its_own_config_and_turns_on_only_what_is_off(self):
         self.assertEqual(engine.main(["local", "enable"]), 0)
@@ -526,6 +703,7 @@ class LocalSnapperTests(unittest.TestCase):
         record = engine.load_local_record()
         self.assertEqual(record["config"], "home")
         self.assertEqual(record["configsBefore"], ["root"])
+        self.assertEqual(record["snapshotsUuid"], "uuid-1")
         self.assertEqual(record["timers"], {"snapper-timeline.timer": {"enabled": False, "active": False}})
 
     def test_enable_refuses_a_config_it_did_not_make(self):

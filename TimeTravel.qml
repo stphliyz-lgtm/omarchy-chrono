@@ -276,13 +276,18 @@ Item {
     if (atNow || restoring || moments.length <= 1) return
     var path = restorePath
     var id = currentMoment.id
+    var args = ["restore", id, path, "--mode", mode || "ask"]
+    // Replace only the item the conflict showed: if it has changed since, the
+    // engine reports the conflict again instead of replacing it.
+    if (mode === "replace" && conflict && conflict.fingerprint) args.push("--expect", conflict.fingerprint)
     conflict = null
     restoring = true
-    chrono.run(["restore", id, path, "--mode", mode || "ask"], function(code, out, err) {
+    chrono.run(args, function(code, out, err) {
       root.restoring = false
       var res = Model.parseJson(out, ({}))
       if (res.conflict) {
-        root.conflict = { path: path, name: Model.baseName(path), isDir: res.isDir === true }
+        root.conflict = { path: path, name: Model.baseName(path), isDir: res.isDir === true,
+                          fingerprint: String(res.fingerprint || "") }
       } else if (res.ok) {
         root.dismissRequested()
       } else {
