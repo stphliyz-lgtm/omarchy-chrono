@@ -1,0 +1,10 @@
+[Unit]
+Description=Chrono: check every ten minutes whether a backup is due
+
+[Timer]
+OnStartupSec=3min
+OnCalendar=*:0/10
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

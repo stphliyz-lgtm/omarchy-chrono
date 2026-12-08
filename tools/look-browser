@@ -1,0 +1,106 @@
+#!/bin/bash
+# Draw the backup browser offscreen and save it as an image, without opening
+# anything on screen. For working on TimeTravel.qml.
+#
+#   tools/look-browser [--path DIR] [--size 1600x1000] [--eval 'view.goTo(3)'] [--late 'console.log(...)'] [--wait ms] [--out shot.png]
+#
+# --eval runs after the backups have loaded, with `view` the TimeTravel item;
+# give it more than once to step through states. The CHRONO_CONFIG_DIR and
+# CHRONO_STATE_DIR environment variables point it at a test setup.
+set -uo pipefail
+
+plugin=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+path=$HOME
+size=1600x1000
+out=""
+wait=2500
+evals=()
+lates=()
+while (( $# )); do
+  case $1 in
+    --path) path=$2; shift 2 ;;
+    --size) size=$2; shift 2 ;;
+    --eval) evals+=("$2"); shift 2 ;;
+    --late) lates+=("$2"); shift 2 ;;
+    --wait) wait=$2; shift 2 ;;
+    --out) out=$2; shift 2 ;;
+    *) echo "unknown option $1" >&2; exit 2 ;;
+  esac
+done
+[[ -n $out ]] || out=$(mktemp --suffix=.png)
+width=${size%x*}
+height=${size#*x}
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir -p "$work/config"
+for item in "$OMARCHY_PATH"/shell/*; do
+  [[ $(basename "$item") == shell.qml ]] || ln -s "$item" "$work/config/$(basename "$item")"
+done
+
+url=$(jq -Rn --arg p "$plugin/TimeTravel.qml" '"file://" + ($p | split("/") | map(@uri) | join("/"))')
+script=$(printf '%s\n' "${evals[@]}" | jq -Rs .)
+late=$( ( (( ${#lates[@]} )) && printf '%s\n' "${lates[@]}" ) | jq -Rs .)
+cat >"$work/config/shell.qml" <<QML
+import QtQuick
+import Quickshell
+import qs.Commons
+
+ShellRoot {
+  id: root
+  property var view
+  property int step: 0
+
+  FloatingWindow {
+    implicitWidth: $width
+    implicitHeight: $height
+    color: "black"
+    Item { id: host; width: $width; height: $height }
+  }
+
+  Timer {
+    interval: 100
+    repeat: true
+    running: true
+    onTriggered: {
+      if (root.step === 0) {
+        // Offscreen windows draw no frames between grabs, so animations
+        // would stay at their first frame: show every state at rest.
+        Style.reduceMotion = true
+        var c = Qt.createComponent($url)
+        if (c.status !== Component.Ready) { console.log("LOOK_ERROR " + c.errorString()); Qt.quit(); return }
+        root.view = c.createObject(host, { width: $width, height: $height, active: true })
+        if (!root.view) { console.log("LOOK_ERROR " + c.errorString()); Qt.quit(); return }
+        root.view.start($(jq -Rn --arg p "$path" '$p'))
+      } else if (root.step === Math.round($wait / 100)) {
+        var view = root.view
+        var lines = $script.split("\n")
+        for (var i = 0; i < lines.length; i++) if (lines[i].trim() !== "") eval(lines[i])
+      } else if (root.step === Math.round($wait / 100) + 7) {
+        var view = root.view
+        var later = $late.split("\n")
+        for (var j = 0; j < later.length; j++) if (later[j].trim() !== "") eval(later[j])
+      } else if (root.step === Math.round($wait / 100) + 8) {
+        host.grabToImage(function(result) {
+          result.saveToFile($(jq -Rn --arg p "$work/shot.png" '$p'))
+          console.log("LOOK_SAVED")
+          Qt.quit()
+        })
+      }
+      root.step++
+    }
+  }
+}
+QML
+
+QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software QT_QPA_PLATFORMTHEME= QT_STYLE_OVERRIDE= \
+  timeout 40 quickshell -p "$work/config" --no-color >"$work/log" 2>&1 </dev/null
+grep -E "WARN|ERROR|qml: " "$work/log" | grep -vE "propertyCache|Cannot open: qrc|LOOK_SAVED|QT_QPA_PLATFORM|actually running wayland|--- WARNING ---|window masks|toplevel-mapping" | sed -E 's/^ *//' | sort -u | head -30
+if [[ -s $work/shot.png ]]; then
+  cp "$work/shot.png" "$out"
+  echo "screenshot: $out"
+else
+  echo "nothing was drawn" >&2
+  tail -20 "$work/log" >&2
+  exit 1
+fi

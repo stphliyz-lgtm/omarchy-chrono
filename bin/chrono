@@ -1,0 +1,1858 @@
+#!/usr/bin/env python3
+"""Chrono: hourly, browsable backups for Omarchy, in the spirit of Time Machine.
+
+Every backup is a folder named for the time it started, holding a complete
+copy of your home folder as it was then. Files that did not change since the
+previous backup are hard links to it, so each backup only costs the space of
+what changed. Backups older than a day are thinned to one a day, and older
+than a month to one a week; when the disk fills up, the oldest go first.
+
+Layout on the backup disk:
+
+    <disk>/ChronoBackups/<hostname>/
+        chrono.json                  identity of this backup set
+        2026-12-08-150000/home/you/  a complete backup
+        2026-12-08-160000.inprogress a backup being made (resumed if cut off)
+        .meta/2026-12-08-150000.json what that backup copied
+
+State lives in ~/.local/state/chrono/status.json (the bar widget watches it)
+and settings in ~/.config/chrono/config.json.
+"""
+
+import argparse
+import contextlib
+import datetime as dt
+import errno
+import fcntl
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import stat as statmod
+import subprocess
+import sys
+import threading
+import time
+import unicodedata
+import urllib.parse
+
+VERSION = "1.0.0"
+HOME = os.path.expanduser("~")
+XDG_CONFIG = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
+XDG_STATE = os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state")
+CONFIG_DIR = os.environ.get("CHRONO_CONFIG_DIR") or os.path.join(XDG_CONFIG, "chrono")
+STATE_DIR = os.environ.get("CHRONO_STATE_DIR") or os.path.join(XDG_STATE, "chrono")
+CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
+STATE_PATH = os.path.join(STATE_DIR, "status.json")
+STATE_LOCK_PATH = os.path.join(STATE_DIR, "status.lock")
+RUN_LOCK_PATH = os.path.join(STATE_DIR, "run.lock")
+LOG_PATH = os.path.join(STATE_DIR, "chrono.log")
+LANGUAGE_FILE = os.environ.get("OMARCHY_LANGUAGE_FILE") or os.path.join(XDG_CONFIG, "omarchy", "language")
+PLUGIN_ID = "chrono"
+SELF = os.path.realpath(__file__)
+
+BACKUP_DIRNAME = "ChronoBackups"
+META_DIRNAME = ".meta"
+SNAP_FMT = "%Y-%m-%d-%H%M%S"
+SNAP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}-\d{6}$")
+HOSTNAME = os.environ.get("CHRONO_HOSTNAME") or socket.gethostname()
+
+DAY = 86400
+EXIT_BUSY = 3
+EXIT_CONFLICT = 4
+EXIT_UNAVAILABLE = 75
+
+# Linux filesystems that keep hard links, permissions and timestamps.
+SUPPORTED_FS = {"ext4", "ext3", "ext2", "btrfs", "xfs", "f2fs", "nilfs2", "jfs", "bcachefs", "zfs", "tmpfs"}
+# Filesystems a removable disk often comes formatted with, which can't hold hard links.
+UNSUPPORTED_FS = {"vfat", "exfat", "ntfs", "ntfs3", "fuseblk", "hfsplus", "apfs", "iso9660", "udf", "msdos"}
+
+# Folders that only hold what can be fetched or rebuilt again, as Time
+# Machine leaves caches out. "~/x" is a path in the home folder; anything
+# else is an rsync pattern matched anywhere.
+DEFAULT_EXCLUDES = [
+    "~/.cache",
+    "~/.local/share/Trash",
+    "~/.thumbnails",
+    "~/.local/share/containers",
+    "~/.local/share/docker",
+    "~/.var/app/*/cache",
+    "~/.npm/_cacache",
+    "~/.cargo/registry/cache",
+    "~/.local/state/chrono",
+]
+
+DEFAULT_CONFIG = {
+    "version": 1,
+    "automatic": True,
+    "intervalMinutes": 60,
+    "destination": None,
+    "sources": ["~"],
+    "excludes": DEFAULT_EXCLUDES,
+    "notify": True,
+    "remindAfterDays": 10,
+}
+
+# ---------------------------------------------------------------- language
+
+# Words shown to people live in the plugin's i18n/<code>.json catalogs, the
+# same files the bar widget and the browser read; the engine's are the
+# "cli.*" keys. The language is the one picked under Setup > Region >
+# Language, read the way the shell reads it, so the terminal, notifications
+# and the bar always agree, and a new language is one more catalog file.
+# Logs stay in English.
+
+I18N_DIR = os.path.join(os.path.dirname(os.path.dirname(SELF)), "i18n")
+_catalogs = {}
+
+
+def language():
+    """Omarchy's display language (en, zh-CN, da...). A missing or odd
+    language file means English, as it does for the shell."""
+    try:
+        with open(LANGUAGE_FILE, encoding="utf-8") as f:
+            code = f.readline().strip()
+    except (OSError, UnicodeDecodeError):
+        code = ""
+    return code if re.fullmatch(r"[a-z]{2,3}(-[A-Za-z]{2})?", code) else "en"
+
+
+def catalog(code):
+    if code not in _catalogs:
+        try:
+            with open(os.path.join(I18N_DIR, code + ".json"), encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            data = {}
+        _catalogs[code] = data if isinstance(data, dict) else {}
+    return _catalogs[code]
+
+
+def plural_category(code, count):
+    """The CLDR plural category of a whole count, by the rules of Omarchy's
+    shell/Commons/Plural.js, so the terminal picks the form the bar would."""
+    n = abs(int(count or 0))
+    n10, n100 = n % 10, n % 100
+    millions = n != 0 and n % 1000000 == 0
+    if code in ("ja", "ko", "zh-CN", "zh-TW", "th", "vi", "id", "ms"):
+        return "other"
+    if code in ("hi", "bn", "fa", "si"):
+        return "one" if n <= 1 else "other"
+    if code in ("fr", "pt-BR"):
+        return "one" if n <= 1 else "many" if millions else "other"
+    if code in ("ca", "es-MX", "it", "pt"):
+        return "one" if n == 1 else "many" if millions else "other"
+    if code == "fil":
+        return "other" if n10 in (4, 6, 9) else "one"
+    if code == "is":
+        return "one" if n10 == 1 and n100 != 11 else "other"
+    if code in ("cs", "sk"):
+        return "one" if n == 1 else "few" if 2 <= n <= 4 else "other"
+    if code == "pl":
+        if n == 1:
+            return "one"
+        return "few" if 2 <= n10 <= 4 and not 12 <= n100 <= 14 else "many"
+    if code in ("ru", "uk"):
+        if n10 == 1 and n100 != 11:
+            return "one"
+        return "few" if 2 <= n10 <= 4 and not 12 <= n100 <= 14 else "many"
+    if code in ("hr", "sr"):
+        if n10 == 1 and n100 != 11:
+            return "one"
+        return "few" if 2 <= n10 <= 4 and not 12 <= n100 <= 14 else "other"
+    if code == "sl":
+        if n100 in (1, 2):
+            return "one" if n100 == 1 else "two"
+        return "few" if 3 <= n100 <= 4 else "other"
+    if code == "lt":
+        if 11 <= n100 <= 19:
+            return "other"
+        return "one" if n10 == 1 else "few" if n10 >= 2 else "other"
+    if code == "lv":
+        if n10 == 0 or 11 <= n100 <= 19:
+            return "zero"
+        return "one" if n10 == 1 else "other"
+    if code == "ro":
+        if n == 1:
+            return "one"
+        return "few" if n == 0 or 1 <= n100 <= 19 else "other"
+    if code == "ar":
+        if n <= 2:
+            return ("zero", "one", "two")[n]
+        return "few" if 3 <= n100 <= 10 else "many" if 11 <= n100 <= 99 else "other"
+    if code == "he":
+        return "one" if n == 1 else "two" if n == 2 else "other"
+    if code == "ga":
+        if n <= 2:
+            return ("other", "one", "two")[n]
+        return "few" if 3 <= n <= 6 else "many" if 7 <= n <= 10 else "other"
+    return "one" if n == 1 else "other"
+
+
+def msg(key, *args, count=None):
+    """The string for key in the display language, its %1, %2... holes filled
+    from args; a plural entry takes the form for count. A string missing from
+    the language falls back to its base language, then to English, then to
+    the key itself, as the shell's Translations do."""
+    code = language()
+    layers = [code, code.split("-")[0], "en"]
+    text = key
+    for layer in dict.fromkeys(layers):
+        entry = catalog(layer).get(key)
+        if isinstance(entry, dict):
+            form = entry.get(plural_category(layer, count))
+            entry = form if isinstance(form, str) and form else entry.get("other")
+        if isinstance(entry, str):
+            text = entry
+            break
+
+    def fill(match):
+        i = int(match.group(1))
+        return str(args[i - 1]) if 0 < i <= len(args) else match.group(0)
+
+    return re.sub(r"%(\d)", fill, text)
+
+
+def text_width(text):
+    """The columns a string takes in a terminal: CJK characters take two."""
+    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in str(text))
+
+
+def print_fields(rows):
+    """Labels and values in two columns, the values lined up."""
+    width = max(text_width(label) for label, _ in rows)
+    for label, value in rows:
+        print(label + " " * (width - text_width(label) + 1), value)
+
+
+# ---------------------------------------------------------------- utilities
+
+
+def now():
+    return time.time()
+
+
+def expand(path):
+    return os.path.abspath(os.path.expanduser(path))
+
+
+def read_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path, data, durable=True):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+        if durable:
+            f.flush()
+            os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def log(message):
+    line = "%s %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), message)
+    print(line, file=sys.stderr, flush=True)
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) > 1 << 20:
+            os.replace(LOG_PATH, LOG_PATH + ".1")
+        with open(LOG_PATH, "a") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+def run(cmd, timeout=30, check=False):
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        if check:
+            raise
+        return subprocess.CompletedProcess(cmd, 127, "", str(exc))
+    if check and res.returncode != 0:
+        raise RuntimeError((res.stderr or res.stdout).strip() or "%s failed" % cmd[0])
+    return res
+
+
+def human_bytes(n):
+    n = float(n or 0)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1000 or unit == "TB":
+            return ("%.0f %s" if unit == "B" else "%.1f %s") % (n, unit)
+        n /= 1000.0
+    return "%d B" % n
+
+
+def snap_time(name):
+    return dt.datetime.strptime(name[:17], SNAP_FMT).timestamp()
+
+
+def friendly_date(ts):
+    return dt.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
+
+
+def notify(title, body="", urgency="normal", action=None):
+    cfg = load_config()
+    if not cfg.get("notify", True) or os.environ.get("CHRONO_NO_NOTIFY"):
+        return
+    glyph = "\U000F006F"  # md-backup-restore
+    sender = shutil.which("omarchy-notification-send")
+    if sender:
+        cmd = [sender, "--app-name", "Chrono", "-g", glyph, "-u", urgency, title]
+        if body:
+            cmd.append(body)
+        if action:
+            cmd += ["--action", action[0]] + list(action[1])
+    elif shutil.which("notify-send"):
+        cmd = ["notify-send", "-a", "Chrono", "-u", urgency, title, body]
+    else:
+        return
+    with contextlib.suppress(OSError):
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+# ---------------------------------------------------------------- config & state
+
+
+def load_config():
+    cfg = dict(DEFAULT_CONFIG)
+    data = read_json(CONFIG_PATH, {})
+    if isinstance(data, dict):
+        cfg.update(data)
+    if not isinstance(cfg.get("excludes"), list):
+        cfg["excludes"] = list(DEFAULT_EXCLUDES)
+    if not isinstance(cfg.get("sources"), list) or not cfg["sources"]:
+        cfg["sources"] = ["~"]
+    try:
+        cfg["intervalMinutes"] = max(5, int(cfg.get("intervalMinutes") or 60))
+    except (TypeError, ValueError):
+        cfg["intervalMinutes"] = 60
+    return cfg
+
+
+def save_config(cfg):
+    write_json(CONFIG_PATH, cfg)
+
+
+@contextlib.contextmanager
+def state_lock():
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(STATE_LOCK_PATH, "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def read_state():
+    data = read_json(STATE_PATH, {})
+    return data if isinstance(data, dict) else {}
+
+
+def update_state(durable=True, **changes):
+    with state_lock():
+        state = read_state()
+        state.update(changes)
+        state["version"] = 1
+        state["updatedAt"] = now()
+        write_json(STATE_PATH, state, durable=durable)
+        return state
+
+
+class RunLock:
+    """One backup, thinning or restore-from-disk at a time."""
+
+    def __init__(self):
+        self.f = None
+
+    def acquire(self):
+        os.makedirs(STATE_DIR, exist_ok=True)
+        self.f = open(RUN_LOCK_PATH, "a+")
+        try:
+            fcntl.flock(self.f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            self.f.close()
+            self.f = None
+            return False
+        self.f.seek(0)
+        self.f.truncate()
+        self.f.write(str(os.getpid()))
+        self.f.flush()
+        return True
+
+    def release(self):
+        if self.f:
+            fcntl.flock(self.f, fcntl.LOCK_UN)
+            self.f.close()
+            self.f = None
+
+
+def running_pid():
+    """The pid holding the run lock, or None when no backup is running."""
+    try:
+        f = open(RUN_LOCK_PATH, "a+")
+    except OSError:
+        return None
+    with f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            f.seek(0)
+            text = f.read().strip()
+            return int(text) if text.isdigit() else -1
+        fcntl.flock(f, fcntl.LOCK_UN)
+        return None
+
+
+# ---------------------------------------------------------------- disks
+
+
+def findmnt_json(args):
+    res = run(["findmnt", "-J", "-o", "TARGET,SOURCE,FSTYPE,UUID,LABEL,OPTIONS"] + args)
+    if res.returncode != 0:
+        return []
+    try:
+        return json.loads(res.stdout).get("filesystems", [])
+    except ValueError:
+        return []
+
+
+def mount_for_uuid(uuid):
+    for fs in findmnt_json(["-S", "UUID=" + uuid]):
+        return fs.get("target")
+    return None
+
+
+def mount_info(path):
+    found = findmnt_json(["-T", path])
+    return found[0] if found else {}
+
+
+def device_for_uuid(uuid):
+    path = "/dev/disk/by-uuid/" + uuid
+    return path if os.path.exists(path) else None
+
+
+def mount_device(dev):
+    res = run(["udisksctl", "mount", "-b", dev, "--no-user-interaction"], timeout=60)
+    if res.returncode != 0:
+        raise RuntimeError((res.stderr or res.stdout).strip() or "udisksctl mount failed")
+    m = re.search(r" at (.+?)\.?\s*$", res.stdout.strip())
+    return m.group(1) if m else None
+
+
+def lsblk_tree():
+    res = run(["lsblk", "-J", "-b", "-o", "NAME,PATH,UUID,LABEL,FSTYPE,SIZE,FSAVAIL,FSSIZE,MOUNTPOINTS,RM,HOTPLUG,TYPE,TRAN,MODEL,RO,PARTTYPE"])
+    if res.returncode != 0:
+        return []
+    try:
+        return json.loads(res.stdout).get("blockdevices", [])
+    except ValueError:
+        return []
+
+
+SYSTEM_MOUNTS = {"/", "/boot", "/boot/efi", "/efi", "/home", "/var", "/usr", "[SWAP]"}
+# Partitions no one backs up to: EFI system and Microsoft reserved/recovery.
+SKIP_PARTTYPES = {"c12a7328-f81f-11d2-ba4b-00a0c93ec93b", "e3c9e316-0b5c-4db8-817d-f92df00215ae",
+                  "de94bba4-06d1-4d40-a16a-bfd50179d6ac"}
+
+
+def list_disks():
+    """Volumes that could hold backups, apart from the disk the system runs from."""
+    disks = []
+
+    def mounts_of(node):
+        return [m for m in (node.get("mountpoints") or []) if m]
+
+    def holds_system(node):
+        if any(m in SYSTEM_MOUNTS for m in mounts_of(node)):
+            return True
+        return any(holds_system(c) for c in node.get("children") or [])
+
+    def walk(node, top, removable):
+        removable = removable or bool(node.get("rm")) or bool(node.get("hotplug"))
+        fstype = node.get("fstype") or ""
+        if (node.get("parttype") or "").lower() in SKIP_PARTTYPES:
+            return
+        if node.get("uuid") and fstype and fstype not in ("swap", "crypto_LUKS", "LVM2_member", "linux_raid_member"):
+            mounts = mounts_of(node)
+            disks.append({
+                "uuid": node.get("uuid"),
+                "device": node.get("path"),
+                "label": node.get("label") or "",
+                "model": (top.get("model") or "").strip(),
+                "fstype": fstype,
+                "size": int(node.get("size") or 0),
+                "free": int(node.get("fsavail") or 0) if node.get("fsavail") is not None else None,
+                "mountpoint": mounts[0] if mounts else None,
+                "removable": removable,
+                "readOnly": bool(node.get("ro")),
+                "supported": fstype in SUPPORTED_FS,
+            })
+        elif fstype == "crypto_LUKS" and not node.get("children"):
+            disks.append({
+                "uuid": node.get("uuid"), "device": node.get("path"), "label": node.get("label") or "",
+                "model": (top.get("model") or "").strip(), "fstype": fstype,
+                "size": int(node.get("size") or 0), "free": None, "mountpoint": None,
+                "removable": removable, "readOnly": bool(node.get("ro")), "supported": False, "locked": True,
+            })
+        for child in node.get("children") or []:
+            walk(child, top, removable)
+
+    for top in lsblk_tree():
+        if top.get("type") in ("loop", "rom") and not top.get("children") and not top.get("fstype"):
+            continue
+        if top.get("type") == "zram" or (top.get("name") or "").startswith("zram"):
+            continue
+        if holds_system(top):
+            continue
+        walk(top, top, False)
+    cfg = load_config()
+    dest = cfg.get("destination") or {}
+    for d in disks:
+        d["selected"] = dest.get("kind") == "volume" and dest.get("uuid") == d["uuid"]
+        d["name"] = d["label"] or d["model"] or os.path.basename(d["device"] or "")
+    return disks
+
+
+# ---------------------------------------------------------------- destination
+
+
+def dest_display_name(cfg):
+    dest = cfg.get("destination") or {}
+    return dest.get("label") or dest.get("path") or msg("cli.thisDisk")
+
+
+def unavailable_text(cfg, status):
+    """Why the backups can't be reached, in words."""
+    key = "cli.unavailable." + str(status)
+    text = msg(key, dest_display_name(cfg))
+    return text if text != key else msg("cli.unavailable", status)
+
+
+def resolve_destination(cfg, mount=True):
+    """Return (backup root, status). The root exists when status is "ok"."""
+    dest = cfg.get("destination")
+    if not dest:
+        return None, "not-configured"
+    if dest.get("kind") == "volume":
+        mp = mount_for_uuid(dest["uuid"])
+        if not mp:
+            dev = device_for_uuid(dest["uuid"])
+            if not dev:
+                return None, "disk-missing"
+            if not mount:
+                return None, "unmounted"
+            try:
+                mount_device(dev)
+            except RuntimeError as exc:
+                log("could not mount %s: %s" % (dev, exc))
+                return None, "mount-failed"
+            mp = mount_for_uuid(dest["uuid"])
+            if not mp:
+                return None, "mount-failed"
+        base = os.path.join(mp, dest.get("subpath") or "")
+    else:
+        base = dest.get("path") or ""
+        if not os.path.isdir(base):
+            return None, "path-missing"
+    root = os.path.join(base, BACKUP_DIRNAME, dest.get("host") or HOSTNAME)
+    try:
+        os.makedirs(os.path.join(root, META_DIRNAME), exist_ok=True)
+    except OSError as exc:
+        log("cannot use %s: %s" % (root, exc))
+        return None, "read-only" if exc.errno == errno.EROFS else "not-writable"
+    ident = os.path.join(root, "chrono.json")
+    if not os.path.exists(ident):
+        with contextlib.suppress(OSError):
+            write_json(ident, {"tool": "chrono", "version": 1, "host": HOSTNAME, "createdAt": now()})
+    return root, "ok"
+
+
+def probe_destination(base):
+    """Check that a folder can hold hard-linked backups. Returns capabilities."""
+    probe = os.path.join(base, ".chrono-probe-%d" % os.getpid())
+    caps = {"hardlinks": False, "xattrs": False}
+    try:
+        with open(probe, "w") as f:
+            f.write("chrono")
+        os.link(probe, probe + ".link")
+        caps["hardlinks"] = os.stat(probe).st_nlink == 2
+        try:
+            os.setxattr(probe, "user.chrono", b"1")
+            caps["xattrs"] = True
+        except OSError:
+            pass
+    except OSError as exc:
+        caps["error"] = exc.strerror or str(exc)
+    finally:
+        for p in (probe, probe + ".link"):
+            with contextlib.suppress(OSError):
+                os.unlink(p)
+    return caps
+
+
+def list_snapshots(root):
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return []
+    return sorted(n for n in names if SNAP_RE.match(n) and os.path.isdir(os.path.join(root, n)))
+
+
+def free_bytes(path):
+    s = os.statvfs(path)
+    return s.f_bavail * s.f_frsize
+
+
+def total_bytes(path):
+    s = os.statvfs(path)
+    return s.f_blocks * s.f_frsize
+
+
+def reserve_bytes(path):
+    override = os.environ.get("CHRONO_RESERVE_BYTES")
+    if override:
+        return int(override)
+    return max(1 << 30, total_bytes(path) // 100)
+
+
+def destination_summary(cfg, root, status):
+    dest = cfg.get("destination") or {}
+    info = {
+        "configured": bool(dest),
+        "available": status == "ok",
+        "status": status,
+        "name": dest_display_name(cfg) if dest else "",
+        "kind": dest.get("kind") or "",
+        "sameDisk": bool(dest.get("sameDisk")),
+        "checkedAt": now(),
+    }
+    if status == "unmounted":
+        info["available"] = True
+    if root and status == "ok":
+        info["root"] = root
+        with contextlib.suppress(OSError):
+            info["freeBytes"] = free_bytes(root)
+            info["totalBytes"] = total_bytes(root)
+    return info
+
+
+def snapshots_summary(root):
+    names = list_snapshots(root) if root else []
+    return {
+        "count": len(names),
+        "oldest": snap_time(names[0]) if names else None,
+        "newest": snap_time(names[-1]) if names else None,
+    }
+
+
+# ---------------------------------------------------------------- retention
+
+
+def plan_thinning(names, now_ts):
+    """Names of backups to delete: keep everything from the last day, the
+    latest of each day for a month, then the latest of each week."""
+    if not names:
+        return []
+    ordered = sorted(names)
+    keep = {ordered[-1]}
+    days, weeks = {}, {}
+    for name in ordered:
+        t = snap_time(name)
+        age = now_ts - t
+        if age < DAY:
+            keep.add(name)
+            continue
+        when = dt.datetime.fromtimestamp(t)
+        if age < 30 * DAY:
+            days[when.date()] = name
+        else:
+            iso = when.isocalendar()
+            weeks[(iso[0], iso[1])] = name
+    keep.update(days.values())
+    keep.update(weeks.values())
+    return [n for n in ordered if n not in keep]
+
+
+def make_dirs_writable(path):
+    """Give the owner write access to every directory under path, so it can be
+    removed. Files are never touched: they are hard links shared with other
+    backups, and changing one would change it in all of them."""
+    with contextlib.suppress(OSError):
+        st = os.lstat(path)
+        if statmod.S_ISDIR(st.st_mode) and (st.st_mode & 0o700) != 0o700:
+            os.chmod(path, statmod.S_IMODE(st.st_mode) | 0o700)
+    for dirpath, dirnames, _ in os.walk(path):
+        for d in dirnames:
+            p = os.path.join(dirpath, d)
+            with contextlib.suppress(OSError):
+                st = os.lstat(p)
+                if statmod.S_ISDIR(st.st_mode) and (st.st_mode & 0o700) != 0o700:
+                    os.chmod(p, statmod.S_IMODE(st.st_mode) | 0o700)
+
+
+def remove_tree(path):
+    make_dirs_writable(path)
+    res = run(["rm", "-rf", "--one-file-system", "--", path], timeout=None)
+    if res.returncode != 0 and os.path.exists(path):
+        raise RuntimeError(res.stderr.strip() or "could not remove " + path)
+
+
+def delete_snapshot(root, name):
+    src = os.path.join(root, name)
+    doomed = src + ".deleting"
+    os.rename(src, doomed)
+    with contextlib.suppress(OSError):
+        os.unlink(os.path.join(root, META_DIRNAME, name + ".json"))
+    remove_tree(doomed)
+    log("deleted backup %s" % name)
+
+
+def cleanup_leftovers(root):
+    for n in os.listdir(root):
+        if n.endswith(".deleting"):
+            with contextlib.suppress(RuntimeError, OSError):
+                remove_tree(os.path.join(root, n))
+
+
+def thin(root, dry_run=False):
+    doomed = plan_thinning(list_snapshots(root), now())
+    if not dry_run:
+        for name in doomed:
+            delete_snapshot(root, name)
+    return doomed
+
+
+def prune_oldest(root, protect):
+    """Delete the oldest backup that isn't protected. Returns its name or None."""
+    for name in list_snapshots(root):
+        if name not in protect:
+            delete_snapshot(root, name)
+            return name
+    return None
+
+
+# ---------------------------------------------------------------- rsync
+
+
+PROGRESS_RE = re.compile(
+    r"^\s*([\d,.]+)\s+(\d+)%\s+(\S+)\s+(\d+:\d{2}:\d{2})(?:\s+\(xfr#(\d+), (?:ir|to)-chk=(\d+)/(\d+)\))?")
+
+
+def parse_progress(line):
+    m = PROGRESS_RE.match(line)
+    if not m:
+        return None
+    out = {
+        "bytes": int(m.group(1).replace(",", "").replace(".", "")),
+        "percent": int(m.group(2)),
+        "rate": m.group(3),
+        "elapsed": m.group(4),
+    }
+    if m.group(6) is not None:
+        out["filesLeft"] = int(m.group(6))
+        out["filesTotal"] = int(m.group(7))
+    return out
+
+
+def stat_number(text, label):
+    m = re.search(r"^" + re.escape(label) + r":\s*([\d,.]+)", text, re.M)
+    return int(m.group(1).replace(",", "").replace(".", "")) if m else 0
+
+
+def parse_stats(text):
+    return {
+        "files": stat_number(text, "Number of files"),
+        "filesCopied": stat_number(text, "Number of regular files transferred"),
+        "totalBytes": stat_number(text, "Total file size"),
+        "copiedBytes": stat_number(text, "Total transferred file size"),
+    }
+
+
+def rsync_excludes(source, cfg, dest_root):
+    """Turn the configured exclusions into rsync patterns relative to source."""
+    patterns = []
+    src = source.rstrip("/") or "/"
+    for raw in cfg.get("excludes") or []:
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        item = raw.strip()
+        if item.startswith("~") or item.startswith("/"):
+            path = os.path.expanduser(item).rstrip("/")
+            if path == src:
+                continue
+            if path.startswith(src + "/"):
+                patterns.append("/" + path[len(src) + 1:])
+        else:
+            patterns.append(item)
+    # Never back up the backups.
+    if dest_root:
+        d = os.path.realpath(dest_root)
+        for candidate in (d, os.path.dirname(os.path.dirname(d))):
+            if candidate.startswith(src + "/"):
+                patterns.append("/" + candidate[len(src) + 1:])
+    return patterns
+
+
+class Stopped(Exception):
+    pass
+
+
+class Backup:
+    def __init__(self, cfg, manual=False):
+        self.cfg = cfg
+        self.manual = manual
+        self.proc = None
+        self.stopping = False
+        self.last_write = 0
+
+    def stop(self, *_):
+        self.stopping = True
+        proc = self.proc
+        if proc and proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.terminate()
+
+    def progress(self, data, base_fraction, share):
+        t = now()
+        if t - self.last_write < 1.0:
+            return
+        self.last_write = t
+        fraction = base_fraction + share * (data["percent"] / 100.0)
+        update_state(durable=False, phase="copying", progress={
+            "fraction": round(min(0.999, fraction), 4),
+            "bytes": data["bytes"],
+            "rate": data["rate"],
+            "filesLeft": data.get("filesLeft"),
+            "filesTotal": data.get("filesTotal"),
+        })
+
+    def rsync(self, source, dest_dir, link_dest, excludes, caps, base_fraction, share):
+        cmd = ["rsync", "-aH", "--no-D", "-x", "--delete", "--delete-excluded",
+               "--numeric-ids", "--no-inc-recursive", "--info=progress2", "--stats"]
+        if caps.get("xattrs"):
+            cmd += ["-A", "-X"]
+        if link_dest:
+            cmd.append("--link-dest=" + link_dest)
+        for pattern in excludes:
+            cmd.append("--exclude=" + pattern)
+        cmd += os.environ.get("CHRONO_RSYNC_EXTRA", "").split()
+        cmd += [source.rstrip("/") + "/", dest_dir.rstrip("/") + "/"]
+        env = dict(os.environ, LC_ALL="C")
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+        errors = []
+
+        def drain():
+            for raw in self.proc.stderr:
+                errors.append(raw.decode("utf-8", "replace").rstrip())
+                if len(errors) > 400:
+                    del errors[:200]
+
+        reader = threading.Thread(target=drain, daemon=True)
+        reader.start()
+        stats_lines = []
+        buf = b""
+        while True:
+            chunk = self.proc.stdout.read1(65536) if hasattr(self.proc.stdout, "read1") else self.proc.stdout.read(4096)
+            if not chunk:
+                break
+            buf += chunk
+            parts = re.split(rb"[\r\n]", buf)
+            buf = parts.pop()
+            for part in parts:
+                line = part.decode("utf-8", "replace")
+                data = parse_progress(line)
+                if data:
+                    self.progress(data, base_fraction, share)
+                elif line.strip():
+                    stats_lines.append(line)
+        code = self.proc.wait()
+        reader.join(timeout=5)
+        self.proc = None
+        return code, parse_stats("\n".join(stats_lines)), errors
+
+    def run(self):
+        cfg = self.cfg
+        root, status = resolve_destination(cfg, mount=True)
+        if not root:
+            update_state(running=False, phase="idle", progress=None, lastAttemptAt=now(), lastAttemptResult=status,
+                         destination=destination_summary(cfg, None, status))
+            if self.manual and status in ("disk-missing", "path-missing", "mount-failed"):
+                notify(msg("cli.notify.missing.title"), msg("cli.notify.missing.body", dest_display_name(cfg)))
+            log("backup skipped: destination %s" % status)
+            return EXIT_UNAVAILABLE
+
+        dest = cfg["destination"]
+        caps = dest.get("caps") or probe_destination(root)
+        if not caps.get("hardlinks"):
+            raise RuntimeError(msg("cli.error.noHardLinks", caps.get("error", "unsupported filesystem")))
+
+        cleanup_leftovers(root)
+        names = list_snapshots(root)
+        latest = names[-1] if names else None
+        stamp = time.strftime(SNAP_FMT)
+        while stamp in names or os.path.exists(os.path.join(root, stamp + ".inprogress")):
+            time.sleep(1)
+            stamp = time.strftime(SNAP_FMT)
+        target = os.path.join(root, stamp + ".inprogress")
+        leftovers = sorted(n for n in os.listdir(root) if n.endswith(".inprogress"))
+        if leftovers:
+            # An interrupted backup: carry on from what it copied.
+            os.rename(os.path.join(root, leftovers[-1]), target)
+            for extra in leftovers[:-1]:
+                remove_tree(os.path.join(root, extra))
+            log("resuming interrupted backup as %s" % stamp)
+        else:
+            os.mkdir(target)
+        started = now()
+        update_state(running=True, phase="preparing", startedAt=started, snapshotName=stamp,
+                     progress={"fraction": 0}, destination=destination_summary(cfg, root, "ok"))
+        log("backing up to %s (%s)" % (os.path.join(root, stamp), "after " + latest if latest else "first backup"))
+
+        pruned = []
+        protect = {latest} if latest else set()
+        # Make room before starting when the disk is already nearly full.
+        while free_bytes(root) < reserve_bytes(root):
+            gone = prune_oldest(root, protect)
+            if not gone:
+                break
+            pruned.append(gone)
+
+        sources = [expand(s) for s in cfg["sources"]]
+        totals = {"files": 0, "filesCopied": 0, "totalBytes": 0, "copiedBytes": 0}
+        warnings = 0
+        share = 1.0 / max(1, len(sources))
+        for i, source in enumerate(sources):
+            if not os.path.isdir(source):
+                log("source %s is missing, skipped" % source)
+                warnings += 1
+                continue
+            rel = source.lstrip("/")
+            dest_dir = os.path.join(target, rel)
+            os.makedirs(dest_dir, exist_ok=True)
+            link = os.path.join(root, latest, rel) if latest else None
+            if link and not os.path.isdir(link):
+                link = None
+            excludes = rsync_excludes(source, cfg, root)
+            while True:
+                if self.stopping:
+                    raise Stopped()
+                code, stats, errors = self.rsync(source, dest_dir, link, excludes, caps, i * share, share)
+                if self.stopping:
+                    raise Stopped()
+                nospace = any("No space left on device" in e for e in errors)
+                if nospace:
+                    gone = prune_oldest(root, protect)
+                    if gone:
+                        pruned.append(gone)
+                        log("disk full, removed oldest backup %s and retrying" % gone)
+                        continue
+                    notify(msg("cli.notify.full.title"), msg("cli.notify.full.body", dest_display_name(cfg)), urgency="critical")
+                    raise RuntimeError(msg("cli.error.full"))
+                if code in (0, 23, 24):
+                    if code:
+                        warnings += 1
+                        skipped = [e for e in errors if e and not e.startswith("rsync error")][:20]
+                        for e in skipped:
+                            log("warning: " + e)
+                    break
+                detail = next((e for e in reversed(errors) if e.strip()), "") or "rsync exited with %d" % code
+                raise RuntimeError(detail)
+            for k in totals:
+                totals[k] += stats.get(k, 0)
+
+        update_state(durable=False, phase="finishing", progress={"fraction": 0.999})
+        final = os.path.join(root, stamp)
+        os.rename(target, final)
+        duration = now() - started
+        meta = dict(totals, name=stamp, startedAt=started, finishedAt=now(), durationSec=round(duration, 1),
+                    warnings=warnings, sources=sources, after=latest, tool=VERSION)
+        with contextlib.suppress(OSError):
+            write_json(os.path.join(root, META_DIRNAME, stamp + ".json"), meta)
+        log("backup %s done in %ds: %d files, %s copied" % (stamp, duration, totals["files"], human_bytes(totals["copiedBytes"])))
+
+        update_state(durable=False, phase="thinning", progress={"fraction": 1})
+        try:
+            thinned = thin(root)
+        except (OSError, RuntimeError) as exc:
+            thinned = []
+            log("thinning failed: %s" % exc)
+
+        state = update_state(running=False, phase="idle", progress=None, pid=None, lastAttemptAt=now(),
+                             lastAttemptResult="ok", lastSuccessAt=started, lastSnapshot=stamp, lastError="",
+                             errorNotified=False, lastStats=meta,
+                             destination=destination_summary(cfg, root, "ok"), snapshots=snapshots_summary(root))
+        if pruned:
+            notify(msg("cli.notify.pruned.title"),
+                   msg("cli.notify.pruned.body", len(pruned), dest_display_name(cfg), count=len(pruned)))
+        if not latest:
+            notify(msg("cli.notify.firstDone.title"), msg("cli.notify.firstDone.body", dest_display_name(cfg)),
+                   action=(msg("cli.notify.browse"), [SELF, "browse"]))
+        if thinned:
+            log("thinned %d old backups" % len(thinned))
+        return 0
+
+
+def is_due(cfg, state):
+    last = state.get("lastSuccessAt") or 0
+    interval = cfg["intervalMinutes"] * 60
+    # A little slack so a timer firing every ten minutes keeps the hour.
+    return now() - last >= interval - 120
+
+
+def backup(cfg, manual=False, if_due=False):
+    lock = RunLock()
+    if not lock.acquire():
+        print(msg("cli.busy"), file=sys.stderr)
+        return EXIT_BUSY
+    job = Backup(cfg, manual=manual)
+    previous = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+    for s in previous:
+        signal.signal(s, job.stop)
+    try:
+        if not cfg.get("destination"):
+            print(msg("cli.noDisk"), file=sys.stderr)
+            update_state(running=False, phase="idle", destination=destination_summary(cfg, None, "not-configured"))
+            return EXIT_UNAVAILABLE
+        if if_due and not is_due(cfg, read_state()):
+            return 0
+        update_state(running=True, phase="preparing", pid=os.getpid(), manual=manual, startedAt=now(),
+                     progress={"fraction": 0})
+        return job.run()
+    except Stopped:
+        log("backup skipped by request; it will resume next time")
+        update_state(running=False, phase="idle", progress=None, pid=None, lastAttemptAt=now(), lastAttemptResult="skipped")
+        return 0
+    except Exception as exc:  # noqa: BLE001 - report every failure to the user
+        detail = str(exc) or exc.__class__.__name__
+        log("backup failed: %s" % detail)
+        state = read_state()
+        update_state(running=False, phase="idle", progress=None, pid=None, lastAttemptAt=now(),
+                     lastAttemptResult="error", lastError=detail, lastErrorAt=now(), errorNotified=True)
+        if not state.get("errorNotified") or manual:
+            notify(msg("cli.notify.failed.title"), detail, urgency="critical")
+        return 1
+    finally:
+        for s, h in previous.items():
+            signal.signal(s, h)
+        lock.release()
+
+
+# ---------------------------------------------------------------- local snapshots
+#
+# Time Machine also keeps hourly snapshots on the computer itself, for when
+# the backup disk is away. On btrfs, snapper does that for /home: Omarchy
+# already uses it for the system, and `chrono local enable` adds a "home"
+# config with hourly snapshots for a day and daily ones for a week, which the
+# user may read. They show up in the browser beside the disk's backups.
+
+LOCAL_CONFIG = os.environ.get("CHRONO_SNAPPER_CONFIG", "home")
+LOCAL_SETTINGS = {
+    "TIMELINE_CREATE": "yes",
+    "TIMELINE_CLEANUP": "yes",
+    "TIMELINE_MIN_AGE": "1800",
+    "TIMELINE_LIMIT_HOURLY": "24",
+    "TIMELINE_LIMIT_DAILY": "7",
+    "TIMELINE_LIMIT_WEEKLY": "0",
+    "TIMELINE_LIMIT_MONTHLY": "0",
+    "TIMELINE_LIMIT_QUARTERLY": "0",
+    "TIMELINE_LIMIT_YEARLY": "0",
+    "NUMBER_CLEANUP": "yes",
+    "NUMBER_LIMIT": "5",
+    "NUMBER_LIMIT_IMPORTANT": "5",
+    "SPACE_LIMIT": "0.2",
+    "FREE_LIMIT": "0.2",
+    "SYNC_ACL": "yes",
+}
+
+
+def snapper_json(args, timeout=20):
+    if not shutil.which("snapper"):
+        return None
+    res = run(["snapper", "--jsonout", "-c", LOCAL_CONFIG] + args, timeout=timeout)
+    if res.returncode != 0:
+        return None
+    try:
+        return json.loads(res.stdout)
+    except ValueError:
+        return None
+
+
+def local_subvolume():
+    data = snapper_json(["get-config"])
+    if isinstance(data, dict):
+        return data.get("SUBVOLUME") or None
+    return None
+
+
+def local_entries():
+    """Snapper snapshots of the home subvolume this user can read."""
+    data = snapper_json(["list", "--disable-used-space"])
+    if not isinstance(data, dict):
+        return []
+    rows = data.get(LOCAL_CONFIG)
+    if not isinstance(rows, list):
+        return []
+    subvol = (local_subvolume() or "/home").rstrip("/") or "/"
+    entries = []
+    for row in rows:
+        number = row.get("number")
+        date = row.get("date") or ""
+        if not number or not date:
+            continue
+        try:
+            when = time.mktime(time.strptime(date[:19], "%Y-%m-%d %H:%M:%S"))
+        except ValueError:
+            continue
+        base = os.path.join(subvol, ".snapshots", str(number), "snapshot")
+        if not os.access(base, os.R_OK | os.X_OK):
+            continue
+        entries.append({"id": "local-%d" % number, "time": when, "kind": "local", "base": base,
+                        "strip": "" if subvol == "/" else subvol})
+    return entries
+
+
+def local_status():
+    if not shutil.which("snapper"):
+        return {"available": False, "enabled": False, "reason": "no-snapper"}
+    if mount_info(HOME).get("fstype") != "btrfs":
+        return {"available": False, "enabled": False, "reason": "not-btrfs"}
+    data = snapper_json(["get-config"])
+    if not isinstance(data, dict):
+        return {"available": True, "enabled": False}
+    entries = local_entries()
+    return {
+        "available": True,
+        "enabled": data.get("TIMELINE_CREATE") == "yes",
+        "readable": bool(entries),
+        "count": len(entries),
+        "newest": max((e["time"] for e in entries), default=None),
+    }
+
+
+def local_enable():
+    """Set up hourly snapshots of /home. Needs root, so it runs through sudo
+    and is meant to be run from a terminal."""
+    subvol = mount_info(HOME).get("target") or "/home"
+    if mount_info(HOME).get("fstype") != "btrfs":
+        raise RuntimeError(msg("cli.error.notBtrfs"))
+    user = os.environ.get("USER") or os.getlogin()
+    if not local_subvolume():
+        run(["sudo", "snapper", "-c", LOCAL_CONFIG, "create-config", subvol], timeout=120, check=True)
+    settings = dict(LOCAL_SETTINGS, ALLOW_USERS=user)
+    run(["sudo", "snapper", "-c", LOCAL_CONFIG, "set-config"] + ["%s=%s" % kv for kv in settings.items()], timeout=60, check=True)
+    run(["sudo", "systemctl", "enable", "--now", "snapper-timeline.timer", "snapper-cleanup.timer"], timeout=60, check=True)
+    # The first one now, so there is something to look at straight away.
+    run(["snapper", "-c", LOCAL_CONFIG, "create", "-c", "timeline", "-d", "chrono"], timeout=60)
+
+
+def snapper_configs():
+    res = run(["sudo", "snapper", "--csvout", "list-configs"], timeout=30)
+    if res.returncode != 0:
+        return []
+    return [line.split(",")[0] for line in res.stdout.splitlines()[1:] if line.strip()]
+
+
+def local_disable(delete):
+    """Stop the hourly snapshots. With delete, also remove the config and
+    every snapshot it took, which puts things back as they were before
+    `chrono local enable`; without it, the snapshots stay (snapper's limits
+    count snapshots, not days, so nothing would age them out)."""
+    if not delete:
+        run(["sudo", "snapper", "-c", LOCAL_CONFIG, "set-config", "TIMELINE_CREATE=no"], timeout=60, check=True)
+        return
+    run(["sudo", "snapper", "-c", LOCAL_CONFIG, "delete-config"], timeout=600, check=True)
+    # Omarchy keeps snapper's timeline timer off; turn it off again unless
+    # another config still takes timeline snapshots.
+    for name in snapper_configs():
+        res = run(["sudo", "snapper", "--jsonout", "-c", name, "get-config"], timeout=30)
+        try:
+            if json.loads(res.stdout).get("TIMELINE_CREATE") == "yes":
+                return
+        except ValueError:
+            continue
+    run(["sudo", "systemctl", "disable", "--now", "snapper-timeline.timer"], timeout=60)
+
+
+def confirm_delete(count):
+    """Ask in the terminal whether to delete the existing snapshots. Keeping
+    them is the default. Returns None when there is no terminal to ask in."""
+    if not sys.stdin.isatty():
+        return None
+    question = msg("cli.local.ask", count, count=count)
+    if shutil.which("gum"):
+        res = subprocess.run(["gum", "confirm", "--default=false",
+                              "--affirmative", msg("cli.local.askDelete"), "--negative", msg("cli.local.askKeep"), question])
+        if res.returncode == 130:
+            raise KeyboardInterrupt
+        return res.returncode == 0
+    try:
+        answer = input("%s [y/N] " % question).strip().lower()
+    except EOFError:
+        return False
+    return answer in set(("y yes " + msg("cli.local.yesWords")).lower().split())
+
+
+# ---------------------------------------------------------------- snapshots for browsing
+
+
+def snapshot_entries(cfg, mount=True):
+    """Every backup that can be browsed, newest first: the backup disk's
+    and the local snapshots."""
+    root, status = resolve_destination(cfg, mount=mount)
+    entries = []
+    if root:
+        for name in list_snapshots(root):
+            entries.append({
+                "id": name,
+                "time": snap_time(name),
+                "kind": "disk",
+                "base": os.path.join(root, name),
+                "strip": "",
+            })
+    if not os.environ.get("CHRONO_NO_LOCAL"):
+        entries += local_entries()
+    entries.sort(key=lambda e: e["time"], reverse=True)
+    return entries, root, status
+
+
+def path_in(entry, live_path):
+    """Where a live absolute path lives inside a backup."""
+    strip = entry.get("strip") or ""
+    rel = live_path[len(strip):] if strip and live_path.startswith(strip) else live_path
+    return entry["base"].rstrip("/") + "/" + rel.lstrip("/")
+
+
+def signature(path):
+    """What an item looked like, comparable between backups and the live disk."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return "missing"
+    if statmod.S_ISDIR(st.st_mode):
+        try:
+            names = sorted(os.listdir(path))
+        except OSError:
+            return "dir:unreadable"
+        parts = []
+        for n in names[:5000]:
+            try:
+                c = os.lstat(os.path.join(path, n))
+                parts.append("%s:%o:%d:%d" % (n, statmod.S_IFMT(c.st_mode), c.st_size if not statmod.S_ISDIR(c.st_mode) else 0,
+                                              c.st_mtime_ns // 1000000000 if not statmod.S_ISDIR(c.st_mode) else 0))
+            except OSError:
+                parts.append(n)
+        return "dir:" + "|".join(parts)
+    return "file:%d:%d" % (st.st_size, st.st_mtime_ns // 1000000000)
+
+
+def versions(cfg, live_path):
+    """Indexes into [now] + backups (newest first) where the item changed
+    compared to the next newer one."""
+    entries, _, status = snapshot_entries(cfg, mount=True)
+    sigs = [signature(live_path)] + [signature(path_in(e, live_path)) for e in entries]
+    changes = [i for i in range(1, len(sigs)) if sigs[i] != sigs[i - 1] and sigs[i] != "missing"]
+    present = [i for i, s in enumerate(sigs) if s != "missing"]
+    return {"path": live_path, "changes": changes, "present": present, "count": len(sigs), "status": status}
+
+
+# ---------------------------------------------------------------- restore
+
+
+def unique_name(path, label):
+    directory, name = os.path.split(path)
+    stem, ext = os.path.splitext(name)
+    if name.startswith(".") and stem == name:
+        ext = ""
+    if os.path.isdir(path):
+        stem, ext = name, ""
+    candidate = os.path.join(directory, "%s (%s)%s" % (stem, label, ext))
+    n = 2
+    while os.path.lexists(candidate):
+        candidate = os.path.join(directory, "%s (%s %d)%s" % (stem, label, n, ext))
+        n += 1
+    return candidate
+
+
+def move_to_trash(path):
+    """Send path to the freedesktop trash; returns where it went."""
+    gio = None if os.environ.get("CHRONO_NO_GIO") else shutil.which("gio")
+    if gio:
+        res = run([gio, "trash", "--", path], timeout=120)
+        if res.returncode == 0:
+            return "trash"
+    trash = os.path.join(HOME, ".local", "share", "Trash")
+    files = os.path.join(trash, "files")
+    info = os.path.join(trash, "info")
+    os.makedirs(files, exist_ok=True)
+    os.makedirs(info, exist_ok=True)
+    name = os.path.basename(path.rstrip("/"))
+    target = os.path.join(files, name)
+    n = 1
+    while os.path.lexists(target) or os.path.exists(os.path.join(info, os.path.basename(target) + ".trashinfo")):
+        n += 1
+        target = os.path.join(files, "%s.%d" % (name, n))
+    with open(os.path.join(info, os.path.basename(target) + ".trashinfo"), "w") as f:
+        f.write("[Trash Info]\nPath=%s\nDeletionDate=%s\n" % (
+            urllib.parse.quote(path), time.strftime("%Y-%m-%dT%H:%M:%S")))
+    shutil.move(path, target)
+    return "trash"
+
+
+def restore(cfg, snapshot, live_path, to_dir=None, mode="ask"):
+    live_path = os.path.abspath(live_path)
+    entries, _, status = snapshot_entries(cfg, mount=True)
+    entry = next((e for e in entries if e["id"] == snapshot), None)
+    if not entry:
+        error = msg("cli.error.noBackup", snapshot) if status == "ok" else unavailable_text(cfg, status)
+        return {"ok": False, "error": error}, 1
+    src = path_in(entry, live_path)
+    if not os.path.lexists(src):
+        return {"ok": False, "error": msg("cli.error.notInBackup", os.path.basename(live_path))}, 1
+    dest = os.path.join(to_dir, os.path.basename(live_path)) if to_dir else live_path
+    label = dt.datetime.fromtimestamp(entry["time"]).strftime("%Y-%m-%d %H.%M")
+    replaced = None
+    if os.path.lexists(dest):
+        if mode == "ask":
+            return {"ok": False, "conflict": True, "path": dest, "isDir": os.path.isdir(dest)}, EXIT_CONFLICT
+        if mode == "keep-both":
+            dest = unique_name(dest, label)
+        elif mode == "replace":
+            replaced = move_to_trash(dest)
+        else:
+            return {"ok": False, "error": "unknown mode " + mode}, 2
+    os.makedirs(os.path.dirname(dest) or "/", exist_ok=True)
+    is_dir = os.path.isdir(src) and not os.path.islink(src)
+    cmd = ["rsync", "-aH", "--no-D"]
+    cmd += [src.rstrip("/") + "/", dest.rstrip("/") + "/"] if is_dir else [src, dest]
+    res = run(cmd, timeout=None)
+    name = os.path.basename(dest)
+    if res.returncode not in (0, 23, 24):
+        error = res.stderr.strip().splitlines()[-1] if res.stderr.strip() else "rsync failed"
+        notify(msg("cli.notify.restoreFailed.title", name), error, urgency="critical")
+        return {"ok": False, "error": error}, 1
+    log("restored %s from %s to %s" % (live_path, snapshot, dest))
+    notify(msg("cli.notify.restored.title", name), msg("cli.notify.restored.body", friendly_date(entry["time"])))
+    return {"ok": True, "restored": dest, "replaced": replaced}, 0
+
+
+# ---------------------------------------------------------------- setup
+
+
+def setup(target, force=False):
+    cfg = load_config()
+    disks = list_disks()
+    disk = next((d for d in disks if target in (d["uuid"], d["device"])), None)
+    if disk is None and os.path.isdir(target):
+        path = os.path.realpath(target)
+        info = mount_info(path)
+        mp = info.get("target")
+        uuid = info.get("uuid")
+        disk = next((d for d in disks if uuid and d["uuid"] == uuid), None)
+        if disk is not None:
+            disk = dict(disk, mountpoint=mp, subpath=os.path.relpath(path, mp) if path != mp else "")
+        else:
+            fstype = info.get("fstype") or ""
+            if fstype in UNSUPPORTED_FS and not force:
+                raise RuntimeError(msg("cli.error.wrongFormat", target, fstype))
+            caps = probe_destination(path)
+            if not caps["hardlinks"]:
+                raise RuntimeError(msg("cli.error.cantHardLink", target, caps.get("error", fstype or "unsupported")))
+            dest = {"kind": "path", "path": path, "label": os.path.basename(path) or path, "host": HOSTNAME,
+                    "fstype": fstype, "caps": caps, "sameDisk": same_disk(path)}
+            cfg["destination"] = dest
+            save_config(cfg)
+            root, status = resolve_destination(cfg)
+            update_state(destination=destination_summary(cfg, root, status), snapshots=snapshots_summary(root))
+            return dest
+    if disk is None:
+        raise RuntimeError(msg("cli.error.noSuchTarget", target))
+    if disk.get("locked"):
+        raise RuntimeError(msg("cli.error.locked", disk["name"]))
+    if not disk["supported"] and not force:
+        raise RuntimeError(msg("cli.error.wrongFormat", disk["name"], disk["fstype"]))
+    mp = disk.get("mountpoint")
+    if not mp:
+        mount_device(disk["device"])
+        mp = mount_for_uuid(disk["uuid"])
+        if not mp:
+            raise RuntimeError(msg("cli.error.mountFailed", disk["device"]))
+    base = os.path.join(mp, disk.get("subpath") or "")
+    caps = probe_destination(base)
+    if not caps["hardlinks"]:
+        raise RuntimeError(msg("cli.error.cantHardLink", disk["name"], caps.get("error", "unsupported")))
+    dest = {"kind": "volume", "uuid": disk["uuid"], "label": disk["name"], "subpath": disk.get("subpath") or "",
+            "host": HOSTNAME, "fstype": disk["fstype"], "caps": caps, "sameDisk": False}
+    cfg["destination"] = dest
+    save_config(cfg)
+    root, status = resolve_destination(cfg)
+    update_state(destination=destination_summary(cfg, root, status), snapshots=snapshots_summary(root))
+    return dest
+
+
+def backing_device(path):
+    """The block device a path is stored on (btrfs subvolumes share theirs)."""
+    source = mount_info(path).get("source") or ""
+    return source.split("[")[0]
+
+
+def same_disk(path):
+    """Whether a folder sits on the disk that holds any of the sources."""
+    mine = backing_device(path)
+    sources = [expand(s) for s in load_config()["sources"]]
+    return bool(mine) and any(backing_device(s) == mine for s in sources)
+
+
+# ---------------------------------------------------------------- commands
+
+
+def cmd_status(args):
+    cfg = load_config()
+    if args.refresh:
+        refresh(cfg)
+    state = read_state()
+    pid = running_pid()
+    if state.get("running") and pid is None:
+        # The process that was backing up is gone without saying so.
+        state = update_state(running=False, phase="idle", progress=None, pid=None)
+    data = {
+        "config": {k: cfg.get(k) for k in ("automatic", "intervalMinutes", "destination", "sources", "excludes", "notify")},
+        "state": state,
+        "running": pid is not None,
+        "nextAt": next_backup_at(cfg, state),
+    }
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False))
+        return 0
+    dest = cfg.get("destination")
+    rows = [(msg("cli.status.disk"), dest_display_name(cfg) if dest else msg("cli.status.noDisk"))]
+    d = state.get("destination") or {}
+    if d.get("freeBytes") is not None:
+        rows.append((msg("cli.status.free"),
+                     msg("cli.status.freeOf", human_bytes(d["freeBytes"]), human_bytes(d.get("totalBytes")))))
+    minutes = cfg["intervalMinutes"]
+    rows.append((msg("cli.status.automatic"),
+                 msg("cli.status.autoOn", minutes, count=minutes) if cfg["automatic"] else msg("cli.status.autoOff")))
+    if state.get("lastSuccessAt"):
+        rows.append((msg("cli.status.latest"), friendly_date(state["lastSuccessAt"])))
+    snaps = state.get("snapshots") or {}
+    if snaps.get("oldest"):
+        kept = snaps.get("count", 0)
+        rows.append((msg("cli.status.oldest"), msg("cli.status.oldestCount", friendly_date(snaps["oldest"]), kept, count=kept)))
+    if pid is not None:
+        prog = state.get("progress") or {}
+        rows.append((msg("cli.status.now"), msg("cli.status.backingUp", round(100 * (prog.get("fraction") or 0)))))
+    elif data["nextAt"]:
+        rows.append((msg("cli.status.next"), friendly_date(data["nextAt"])))
+    if state.get("lastAttemptResult") == "error":
+        rows.append((msg("cli.status.lastError"), state.get("lastError")))
+    print_fields(rows)
+    return 0
+
+
+def next_backup_at(cfg, state):
+    if not cfg.get("automatic") or not cfg.get("destination"):
+        return None
+    last = state.get("lastSuccessAt") or 0
+    return max(now(), last + cfg["intervalMinutes"] * 60)
+
+
+def refresh(cfg):
+    root, status = resolve_destination(cfg, mount=False)
+    changes = {"destination": destination_summary(cfg, root, status)}
+    if root:
+        changes["snapshots"] = snapshots_summary(root)
+    if not os.environ.get("CHRONO_NO_LOCAL"):
+        changes["local"] = local_status()
+    if not running_pid():
+        changes.update(running=False, pid=None)
+        if read_state().get("running"):
+            changes.update(phase="idle", progress=None)
+    return update_state(durable=False, **changes)
+
+
+def cmd_refresh(args):
+    refresh(load_config())
+    return 0
+
+
+def cmd_backup(args):
+    return backup(load_config(), manual=not args.if_due, if_due=args.if_due)
+
+
+def systemd_unit_installed(name):
+    return os.path.exists(os.path.join(XDG_CONFIG, "systemd", "user", name))
+
+
+def cmd_start(args):
+    if running_pid():
+        print(msg("cli.busy"))
+        return 0
+    cfg = load_config()
+    if not cfg.get("destination"):
+        print(msg("cli.noDisk"), file=sys.stderr)
+        return EXIT_UNAVAILABLE
+    update_state(running=True, phase="preparing", progress={"fraction": 0}, manual=True, startedAt=now())
+    if systemd_unit_installed("chrono-backup.service"):
+        res = run(["systemctl", "--user", "start", "--no-block", "chrono-backup.service"])
+        if res.returncode == 0:
+            return 0
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(LOG_PATH, "a") as out:
+        subprocess.Popen([sys.executable, SELF, "backup"], stdout=out, stderr=out, stdin=subprocess.DEVNULL,
+                         start_new_session=True)
+    return 0
+
+
+def cmd_stop(args):
+    pid = running_pid()
+    if systemd_unit_installed("chrono-backup.service"):
+        run(["systemctl", "--user", "stop", "chrono-backup.service", "chrono.service"])
+    if pid and pid > 0:
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGTERM)
+    for _ in range(50):
+        if not running_pid():
+            break
+        time.sleep(0.1)
+    if not running_pid():
+        state = read_state()
+        if state.get("running"):
+            update_state(running=False, phase="idle", progress=None, pid=None, lastAttemptResult="skipped")
+    return 0
+
+
+def cmd_tick(args):
+    cfg = load_config()
+    state = read_state()
+    if not cfg.get("destination"):
+        return 0
+    code = 0
+    if cfg.get("automatic") and is_due(cfg, state) and not running_pid():
+        code = backup(cfg, manual=False, if_due=True)
+    else:
+        refresh(cfg)
+    # Like Time Machine, speak up when backups have quietly stopped happening.
+    state = read_state()
+    last = state.get("lastSuccessAt")
+    days = cfg.get("remindAfterDays") or 0
+    if cfg.get("automatic") and last and days and now() - last > days * DAY:
+        if now() - (state.get("lastReminderAt") or 0) > DAY:
+            update_state(lastReminderAt=now())
+            days_since = int((now() - last) // DAY)
+            notify(msg("cli.notify.overdue.title", days_since, count=days_since),
+                   msg("cli.notify.overdue.body", friendly_date(last), dest_display_name(cfg)))
+    return 0 if code in (0, EXIT_UNAVAILABLE, EXIT_BUSY) else code
+
+
+def cmd_list(args):
+    cfg = load_config()
+    entries, root, status = snapshot_entries(cfg, mount=not args.no_mount)
+    if args.json:
+        print(json.dumps({"status": status, "root": root, "home": HOME, "snapshots": entries,
+                          "sources": [expand(s) for s in cfg["sources"]]}, ensure_ascii=False))
+        return 0 if root or entries else EXIT_UNAVAILABLE
+    if not root:
+        print(unavailable_text(cfg, status), file=sys.stderr)
+    for e in entries:
+        print(("%-20s %s  %s" % (e["id"], friendly_date(e["time"]), msg("cli.list.local") if e["kind"] == "local" else "")).rstrip())
+    return 0 if root or entries else EXIT_UNAVAILABLE
+
+
+def cmd_versions(args):
+    print(json.dumps(versions(load_config(), os.path.abspath(args.path)), ensure_ascii=False))
+    return 0
+
+
+def cmd_restore(args):
+    result, code = restore(load_config(), args.snapshot, args.path, to_dir=args.to, mode=args.mode)
+    print(json.dumps(result, ensure_ascii=False))
+    return code
+
+
+def cmd_disks(args):
+    disks = list_disks()
+    if args.json:
+        print(json.dumps(disks, ensure_ascii=False))
+        return 0
+    if not disks:
+        print(msg("cli.disks.none"))
+    for d in disks:
+        flag = "*" if d["selected"] else " "
+        note = "" if d["supported"] else "  (%s)" % msg("cli.disks.unsupported", msg("cli.disks.locked") if d.get("locked") else d["fstype"])
+        print("%s %-24s %-8s %10s  %s%s" % (flag, d["name"], d["fstype"], human_bytes(d["size"]), d["uuid"], note))
+    return 0
+
+
+def cmd_setup(args):
+    if args.none:
+        cfg = load_config()
+        cfg["destination"] = None
+        save_config(cfg)
+        update_state(destination=destination_summary(cfg, None, "not-configured"), snapshots=snapshots_summary(None))
+        print(json.dumps({"ok": True}) if args.json else msg("cli.setup.removed"))
+        return 0
+    if not args.target:
+        print(msg("cli.setup.usage"), file=sys.stderr)
+        return 2
+    try:
+        dest = setup(args.target, force=args.force)
+    except (RuntimeError, OSError) as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        else:
+            print(msg("cli.setup.failed", args.target, exc), file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps({"ok": True, "destination": dest}, ensure_ascii=False))
+    else:
+        print(msg("cli.setup.done", dest["label"]))
+        if dest.get("sameDisk"):
+            print(msg("cli.setup.sameDisk"))
+    return 0
+
+
+def cmd_auto(args):
+    cfg = load_config()
+    if args.value in ("on", "off"):
+        cfg["automatic"] = args.value == "on"
+    elif args.value == "toggle":
+        cfg["automatic"] = not cfg.get("automatic", True)
+    save_config(cfg)
+    update_state(durable=False)
+    print(msg("cli.auto.on") if cfg["automatic"] else msg("cli.auto.off"))
+    return 0
+
+
+def cmd_exclude(args):
+    cfg = load_config()
+    items = list(cfg.get("excludes") or [])
+
+    def norm(p):
+        if p.startswith("/") or p.startswith("~") or p.startswith("."):
+            full = os.path.abspath(os.path.expanduser(p))
+            return "~" + full[len(HOME):] if full == HOME or full.startswith(HOME + "/") else full
+        return p
+
+    if args.action == "add":
+        for p in args.paths:
+            n = norm(p)
+            if n not in items:
+                items.append(n)
+    elif args.action == "remove":
+        drop = {norm(p) for p in args.paths}
+        items = [i for i in items if i not in drop]
+    elif args.action == "reset":
+        items = list(DEFAULT_EXCLUDES)
+    if args.action != "list":
+        cfg["excludes"] = items
+        save_config(cfg)
+    if args.json:
+        print(json.dumps(items, ensure_ascii=False))
+    else:
+        for i in items:
+            print(i)
+    return 0
+
+
+def cmd_thin(args):
+    cfg = load_config()
+    root, status = resolve_destination(cfg)
+    if not root:
+        print(unavailable_text(cfg, status), file=sys.stderr)
+        return EXIT_UNAVAILABLE
+    lock = RunLock()
+    if not args.dry_run and not lock.acquire():
+        print(msg("cli.busyTryLater"), file=sys.stderr)
+        return EXIT_BUSY
+    try:
+        doomed = thin(root, dry_run=args.dry_run)
+    finally:
+        lock.release()
+    for n in doomed:
+        print(msg("cli.thin.wouldDelete" if args.dry_run else "cli.thin.deleted", n))
+    if not args.dry_run:
+        update_state(snapshots=snapshots_summary(root))
+    return 0
+
+
+def cmd_delete(args):
+    cfg = load_config()
+    root, status = resolve_destination(cfg)
+    if not root:
+        print(unavailable_text(cfg, status), file=sys.stderr)
+        return EXIT_UNAVAILABLE
+    if args.snapshot not in list_snapshots(root):
+        print(msg("cli.delete.notFound", args.snapshot), file=sys.stderr)
+        return 1
+    lock = RunLock()
+    if not lock.acquire():
+        print(msg("cli.busyTryLater"), file=sys.stderr)
+        return EXIT_BUSY
+    try:
+        delete_snapshot(root, args.snapshot)
+    finally:
+        lock.release()
+    update_state(snapshots=snapshots_summary(root))
+    return 0
+
+
+def cmd_local(args):
+    if args.action == "enable":
+        try:
+            local_enable()
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            print(msg("cli.local.enableFailed", exc), file=sys.stderr)
+            return 1
+        print(msg("cli.local.on"))
+    elif args.action == "disable":
+        if not local_subvolume():
+            print(msg("cli.local.notOn"))
+            return 0
+        count = len(local_entries())
+        delete = args.delete if args.delete or args.keep else None
+        if args.keep:
+            delete = False
+        if delete is None:
+            # Nothing to keep: take the config away too.
+            delete = True if count == 0 else confirm_delete(count)
+            if delete is None:
+                print(msg("cli.local.keptNoTty"))
+                delete = False
+        try:
+            local_disable(delete)
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            print(msg("cli.local.disableFailed", exc), file=sys.stderr)
+            return 1
+        print(msg("cli.local.deleted") if delete else msg("cli.local.kept", count, count=count))
+    st = local_status()
+    update_state(durable=False, local=st)
+    if args.action == "status":
+        n = st.get("count") or 0
+        if not st["available"]:
+            key = "cli.local.unavailable." + str(st.get("reason"))
+            text = msg(key)
+            print(text if text != key else msg("cli.local.unavailable", st.get("reason")))
+        elif st["enabled"]:
+            print(msg("cli.local.statusOn", n, count=n))
+        else:
+            print(msg("cli.local.statusOffKept", n, count=n) if n else msg("cli.local.statusOff"))
+    return 0
+
+
+def cmd_browse(args):
+    payload = json.dumps({"path": os.path.abspath(args.path) if args.path else HOME})
+    res = run(["omarchy-shell", "shell", "summon", PLUGIN_ID, payload])
+    if res.returncode != 0:
+        print(res.stderr.strip() or msg("cli.browse.failed"), file=sys.stderr)
+        return 1
+    return 0
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if len(argv) == 2 and argv[0] == "--say":
+        # For install.sh and uninstall.sh: one catalog string, in the display language.
+        print(msg(argv[1]))
+        return 0
+    parser = argparse.ArgumentParser(prog="chrono", description=msg("cli.help.description"))
+    parser.add_argument("--version", action="version", version="chrono " + VERSION)
+    sub = parser.add_subparsers(dest="command")
+
+    p = sub.add_parser("status", help=msg("cli.help.status"))
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--refresh", action="store_true", help=msg("cli.help.statusRefresh"))
+    p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("refresh", help=msg("cli.help.refresh"))
+    p.set_defaults(func=cmd_refresh)
+
+    p = sub.add_parser("backup", help=msg("cli.help.backup"))
+    p.add_argument("--if-due", action="store_true", help=msg("cli.help.backupIfDue"))
+    p.set_defaults(func=cmd_backup)
+
+    p = sub.add_parser("start", help=msg("cli.help.start"))
+    p.set_defaults(func=cmd_start)
+
+    p = sub.add_parser("stop", help=msg("cli.help.stop"))
+    p.set_defaults(func=cmd_stop)
+
+    p = sub.add_parser("tick", help=msg("cli.help.tick"))
+    p.set_defaults(func=cmd_tick)
+
+    p = sub.add_parser("list", help=msg("cli.help.list"))
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--no-mount", action="store_true")
+    p.set_defaults(func=cmd_list)
+
+    p = sub.add_parser("versions", help=msg("cli.help.versions"))
+    p.add_argument("path")
+    p.set_defaults(func=cmd_versions)
+
+    p = sub.add_parser("restore", help=msg("cli.help.restore"))
+    p.add_argument("snapshot")
+    p.add_argument("path", help=msg("cli.help.restorePath"))
+    p.add_argument("--to", help=msg("cli.help.restoreTo"))
+    p.add_argument("--mode", choices=["ask", "keep-both", "replace"], default="ask",
+                   help=msg("cli.help.restoreMode"))
+    p.set_defaults(func=cmd_restore)
+
+    p = sub.add_parser("disks", help=msg("cli.help.disks"))
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_disks)
+
+    p = sub.add_parser("setup", help=msg("cli.help.setup"))
+    p.add_argument("target", nargs="?")
+    p.add_argument("--none", action="store_true", help=msg("cli.help.setupNone"))
+    p.add_argument("--force", action="store_true")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_setup)
+
+    p = sub.add_parser("auto", help=msg("cli.help.auto"))
+    p.add_argument("value", nargs="?", choices=["on", "off", "toggle"])
+    p.set_defaults(func=cmd_auto)
+
+    p = sub.add_parser("exclude", help=msg("cli.help.exclude"))
+    p.add_argument("action", choices=["list", "add", "remove", "reset"], nargs="?", default="list")
+    p.add_argument("paths", nargs="*")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_exclude)
+
+    p = sub.add_parser("thin", help=msg("cli.help.thin"))
+    p.add_argument("--dry-run", action="store_true")
+    p.set_defaults(func=cmd_thin)
+
+    p = sub.add_parser("delete", help=msg("cli.help.delete"))
+    p.add_argument("snapshot")
+    p.set_defaults(func=cmd_delete)
+
+    p = sub.add_parser("local", help=msg("cli.help.local"))
+    p.add_argument("action", choices=["status", "enable", "disable"], nargs="?", default="status")
+    choice = p.add_mutually_exclusive_group()
+    choice.add_argument("--delete", action="store_true", help=msg("cli.help.localDelete"))
+    choice.add_argument("--keep", action="store_true", help=msg("cli.help.localKeep"))
+    p.set_defaults(func=cmd_local)
+
+    p = sub.add_parser("browse", help=msg("cli.help.browse"))
+    p.add_argument("path", nargs="?")
+    p.set_defaults(func=cmd_browse)
+
+    args = parser.parse_args(argv)
+    if not args.command:
+        args = parser.parse_args(["status"])
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

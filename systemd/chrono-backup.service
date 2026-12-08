@@ -1,0 +1,10 @@
+[Unit]
+Description=Chrono: back up now
+
+[Service]
+Type=oneshot
+ExecStart="@CHRONO@" backup
+Nice=5
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+TimeoutStopSec=60

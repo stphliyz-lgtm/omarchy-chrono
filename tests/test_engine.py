@@ -1,0 +1,550 @@
+"""End-to-end tests for bin/chrono, run against throwaway folders.
+
+    python3 -m unittest discover -s tests -v
+
+Each test gets its own config, state, home and backup folder through the
+CHRONO_* environment variables, so nothing touches the real setup.
+"""
+
+import atexit
+import datetime as dt
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CHRONO = os.path.join(os.path.dirname(HERE), "bin", "chrono")
+
+
+def load_module():
+    loader = importlib.machinery.SourceFileLoader("chrono_engine", CHRONO)
+    spec = importlib.util.spec_from_loader("chrono_engine", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+sys.dont_write_bytecode = True
+
+# The tests read English whatever language this machine is set to; the
+# language tests switch it themselves. Set before loading the engine, which
+# reads the variable once, and inherited by every chrono the tests run.
+_lang_dir = tempfile.mkdtemp(prefix="chrono-test-lang-")
+with open(os.path.join(_lang_dir, "language"), "w") as _f:
+    _f.write("en\n")
+os.environ["OMARCHY_LANGUAGE_FILE"] = os.path.join(_lang_dir, "language")
+atexit.register(shutil.rmtree, _lang_dir, True)
+
+engine = load_module()
+I18N = os.path.join(os.path.dirname(HERE), "i18n")
+
+
+def read(path):
+    with open(path) as f:
+        return f.read()
+
+
+def stamp(ts):
+    return dt.datetime.fromtimestamp(ts).strftime(engine.SNAP_FMT)
+
+
+class RetentionTests(unittest.TestCase):
+    def test_keeps_everything_from_the_last_day(self):
+        now = time.time()
+        names = [stamp(now - h * 3600) for h in range(0, 23)]
+        self.assertEqual(engine.plan_thinning(names, now), [])
+
+    def test_one_a_day_for_a_month_then_one_a_week(self):
+        now = dt.datetime(2026, 12, 8, 12, 0).timestamp()
+        names = []
+        # Hourly backups for 90 days.
+        for h in range(0, 90 * 24):
+            names.append(stamp(now - h * 3600))
+        doomed = set(engine.plan_thinning(names, now))
+        kept = sorted(set(names) - doomed)
+        recent = [n for n in kept if now - engine.snap_time(n) < engine.DAY]
+        self.assertEqual(len(recent), 24)
+        month = [n for n in kept if engine.DAY <= now - engine.snap_time(n) < 30 * engine.DAY]
+        days = {n[:10] for n in month}
+        self.assertEqual(len(month), len(days), "one backup per day in the last month")
+        old = [n for n in kept if now - engine.snap_time(n) >= 30 * engine.DAY]
+        weeks = {dt.datetime.fromtimestamp(engine.snap_time(n)).isocalendar()[:2] for n in old}
+        self.assertEqual(len(old), len(weeks), "one backup per week before that")
+        # Thinning twice changes nothing more.
+        self.assertEqual(engine.plan_thinning(kept, now), [])
+
+    def test_latest_is_always_kept(self):
+        now = time.time()
+        names = [stamp(now - 400 * engine.DAY), stamp(now - 399 * engine.DAY)]
+        self.assertEqual(engine.plan_thinning(names, now), [names[0]])
+
+    def test_progress_line(self):
+        p = engine.parse_progress("    123,456,789  45%   12.34MB/s    0:01:23 (xfr#12, to-chk=456/7890)")
+        self.assertEqual(p["bytes"], 123456789)
+        self.assertEqual(p["percent"], 45)
+        self.assertEqual(p["filesLeft"], 456)
+        self.assertEqual(p["filesTotal"], 7890)
+        self.assertIsNone(engine.parse_progress("sending incremental file list"))
+
+
+class EngineTestCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="chrono-test-")
+        self.home = os.path.join(self.tmp, "home")
+        self.dest = os.path.join(self.tmp, "disk")
+        os.makedirs(self.home)
+        os.makedirs(self.dest)
+        self.env = dict(os.environ,
+                        HOME=self.home,
+                        CHRONO_CONFIG_DIR=os.path.join(self.tmp, "config"),
+                        CHRONO_STATE_DIR=os.path.join(self.tmp, "state"),
+                        CHRONO_HOSTNAME="testbox",
+                        CHRONO_NO_NOTIFY="1",
+                        CHRONO_NO_GIO="1",
+                        CHRONO_RESERVE_BYTES="0",
+                        CHRONO_NO_LOCAL="1")
+        self.write("Documents/report.txt", "first draft")
+        self.write("Documents/notes.md", "notes")
+        self.write("Pictures/cat.jpg", "meow" * 1000)
+        self.write(".cache/big.bin", "x" * 10000)
+        self.write(".config/app/settings.json", "{}")
+        out = self.chrono("setup", self.dest, "--json")
+        self.assertTrue(json.loads(out.stdout)["ok"], out.stdout + out.stderr)
+        cfg = self.config()
+        cfg["sources"] = [self.home]
+        self.save_config(cfg)
+
+    def tearDown(self):
+        engine.make_dirs_writable(self.tmp)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    # helpers
+
+    def write(self, rel, text):
+        path = os.path.join(self.home, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+        return path
+
+    def chrono(self, *args, check=True):
+        res = subprocess.run([sys.executable, CHRONO] + list(args), env=self.env, capture_output=True, text=True,
+                             timeout=120)
+        if check and res.returncode not in (0,):
+            self.fail("chrono %s exited %d\n%s\n%s" % (" ".join(args), res.returncode, res.stdout, res.stderr))
+        return res
+
+    def config(self):
+        with open(os.path.join(self.env["CHRONO_CONFIG_DIR"], "config.json")) as f:
+            return json.load(f)
+
+    def save_config(self, cfg):
+        with open(os.path.join(self.env["CHRONO_CONFIG_DIR"], "config.json"), "w") as f:
+            json.dump(cfg, f)
+
+    def state(self):
+        with open(os.path.join(self.env["CHRONO_STATE_DIR"], "status.json")) as f:
+            return json.load(f)
+
+    @property
+    def root(self):
+        return os.path.join(self.dest, "ChronoBackups", "testbox")
+
+    def snapshots(self):
+        return engine.list_snapshots(self.root)
+
+    def in_snap(self, name, rel):
+        return os.path.join(self.root, name, self.home.lstrip("/"), rel)
+
+    def backup(self):
+        # Backups are named to the second.
+        snaps = self.snapshots()
+        if snaps and snaps[-1] >= time.strftime(engine.SNAP_FMT):
+            time.sleep(1.1)
+        self.chrono("backup")
+        return self.snapshots()[-1]
+
+
+class BackupTests(EngineTestCase):
+    def test_first_backup_copies_everything_but_caches(self):
+        name = self.backup()
+        self.assertTrue(os.path.isfile(self.in_snap(name, "Documents/report.txt")))
+        self.assertTrue(os.path.isfile(self.in_snap(name, ".config/app/settings.json")))
+        self.assertFalse(os.path.exists(self.in_snap(name, ".cache")))
+        state = self.state()
+        self.assertEqual(state["lastAttemptResult"], "ok")
+        self.assertEqual(state["lastSnapshot"], name)
+        self.assertFalse(state["running"])
+        self.assertEqual(state["snapshots"]["count"], 1)
+        meta = json.loads(read(os.path.join(self.root, ".meta", name + ".json")))
+        self.assertGreaterEqual(meta["files"], 4)
+
+    def test_unchanged_files_are_hard_links(self):
+        first = self.backup()
+        self.write("Documents/report.txt", "second draft")
+        os.unlink(os.path.join(self.home, "Documents/notes.md"))
+        self.write("Documents/new.txt", "new")
+        second = self.backup()
+        a = os.stat(self.in_snap(first, "Pictures/cat.jpg"))
+        b = os.stat(self.in_snap(second, "Pictures/cat.jpg"))
+        self.assertEqual(a.st_ino, b.st_ino, "unchanged file shares its inode")
+        self.assertNotEqual(os.stat(self.in_snap(first, "Documents/report.txt")).st_ino,
+                            os.stat(self.in_snap(second, "Documents/report.txt")).st_ino)
+        self.assertEqual(read(self.in_snap(first, "Documents/report.txt")), "first draft")
+        self.assertEqual(read(self.in_snap(second, "Documents/report.txt")), "second draft")
+        self.assertTrue(os.path.exists(self.in_snap(first, "Documents/notes.md")))
+        self.assertFalse(os.path.exists(self.in_snap(second, "Documents/notes.md")))
+        self.assertTrue(os.path.exists(self.in_snap(second, "Documents/new.txt")))
+
+    def test_user_exclusions(self):
+        self.chrono("exclude", "add", os.path.join(self.home, "Pictures"))
+        name = self.backup()
+        self.assertFalse(os.path.exists(self.in_snap(name, "Pictures")))
+        self.assertIn("~/Pictures", self.config()["excludes"])
+
+    def test_interrupted_backup_is_resumed(self):
+        first = self.backup()
+        partial = os.path.join(self.root, "2000-01-01-000000.inprogress")
+        os.makedirs(os.path.join(partial, self.home.lstrip("/"), "Stale"))
+        second = self.backup()
+        self.assertFalse(any(n.endswith(".inprogress") for n in os.listdir(self.root)))
+        self.assertEqual(self.snapshots(), [first, second])
+        self.assertFalse(os.path.exists(self.in_snap(second, "Stale")), "files gone from the source are removed")
+
+    def test_read_only_folders_can_be_deleted(self):
+        ro = os.path.join(self.home, "go/pkg/mod/example@v1")
+        os.makedirs(ro)
+        with open(os.path.join(ro, "mod.go"), "w") as f:
+            f.write("package x")
+        os.chmod(ro, 0o555)
+        os.chmod(os.path.dirname(ro), 0o555)
+        first = self.backup()
+        second = self.backup()
+        self.chrono("delete", first)
+        self.assertEqual(self.snapshots(), [second])
+        # The shared file kept its permissions in the remaining backup.
+        kept = self.in_snap(second, "go/pkg/mod/example@v1")
+        self.assertEqual(os.stat(kept).st_mode & 0o777, 0o555)
+        os.chmod(os.path.dirname(ro), 0o755)
+        os.chmod(ro, 0o755)
+
+    def test_full_disk_drops_oldest_but_keeps_latest(self):
+        names = [self.backup() for _ in range(3)]
+        self.env["CHRONO_RESERVE_BYTES"] = str(10 ** 18)
+        newest = self.backup()
+        self.assertEqual(self.snapshots(), [names[-1], newest])
+
+    def test_not_configured_and_missing_destination(self):
+        shutil.rmtree(self.dest)
+        res = self.chrono("backup", check=False)
+        self.assertEqual(res.returncode, engine.EXIT_UNAVAILABLE)
+        self.assertEqual(self.state()["lastAttemptResult"], "path-missing")
+        self.chrono("setup", "--none")
+        res = self.chrono("backup", check=False)
+        self.assertEqual(res.returncode, engine.EXIT_UNAVAILABLE)
+
+    def test_tick_backs_up_only_when_due(self):
+        self.chrono("tick")
+        self.assertEqual(len(self.snapshots()), 1)
+        self.chrono("tick")
+        self.assertEqual(len(self.snapshots()), 1, "not due again within the hour")
+        self.chrono("auto", "off")
+        st = self.state()
+        st["lastSuccessAt"] -= 7200
+        with open(os.path.join(self.env["CHRONO_STATE_DIR"], "status.json"), "w") as f:
+            json.dump(st, f)
+        self.chrono("tick")
+        self.assertEqual(len(self.snapshots()), 1, "automatic backups are off")
+
+    def test_stop_leaves_a_resumable_backup(self):
+        # Enough data that rsync is still copying when it is stopped.
+        big = os.path.join(self.home, "Videos")
+        os.makedirs(big)
+        for i in range(40):
+            with open(os.path.join(big, "clip%02d.bin" % i), "wb") as f:
+                f.write(os.urandom(4 << 20))
+        slow = dict(self.env, CHRONO_RSYNC_EXTRA="--bwlimit=4000")
+        proc = subprocess.Popen([sys.executable, CHRONO, "backup"], env=slow,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            if os.path.exists(self.root) and any(n.endswith(".inprogress") for n in os.listdir(self.root)):
+                break
+            time.sleep(0.05)
+        time.sleep(0.3)
+        proc.send_signal(signal.SIGTERM)
+        proc.wait(timeout=30)
+        state = self.state()
+        if state["lastAttemptResult"] == "ok":
+            self.skipTest("the backup finished before it could be stopped")
+        self.assertEqual(state["lastAttemptResult"], "skipped")
+        self.assertFalse(state["running"])
+        self.assertTrue(any(n.endswith(".inprogress") for n in os.listdir(self.root)))
+        self.assertEqual(self.snapshots(), [])
+        name = self.backup()
+        self.assertEqual(len(os.listdir(self.in_snap(name, "Videos"))), 40)
+
+
+class RestoreTests(EngineTestCase):
+    def test_restore_deleted_file(self):
+        name = self.backup()
+        path = os.path.join(self.home, "Documents/notes.md")
+        os.unlink(path)
+        out = json.loads(self.chrono("restore", name, path).stdout)
+        self.assertTrue(out["ok"])
+        self.assertEqual(read(path), "notes")
+        # A restored file is a copy, never a link into the backup.
+        self.assertNotEqual(os.stat(path).st_ino, os.stat(self.in_snap(name, "Documents/notes.md")).st_ino)
+
+    def test_conflict_keep_both_and_replace(self):
+        name = self.backup()
+        path = self.write("Documents/report.txt", "rewritten")
+        res = self.chrono("restore", name, path, check=False)
+        self.assertEqual(res.returncode, engine.EXIT_CONFLICT)
+        self.assertTrue(json.loads(res.stdout)["conflict"])
+        out = json.loads(self.chrono("restore", name, path, "--mode", "keep-both").stdout)
+        self.assertNotEqual(out["restored"], path)
+        self.assertTrue(os.path.basename(out["restored"]).startswith("report ("))
+        self.assertEqual(read(out["restored"]), "first draft")
+        self.assertEqual(read(path), "rewritten")
+        out = json.loads(self.chrono("restore", name, path, "--mode", "replace").stdout)
+        self.assertEqual(out["restored"], path)
+        self.assertEqual(read(path), "first draft")
+        trashed = os.listdir(os.path.join(self.home, ".local/share/Trash/files"))
+        self.assertIn("report.txt", trashed)
+
+    def test_restore_folder_elsewhere(self):
+        name = self.backup()
+        target = os.path.join(self.tmp, "restored")
+        os.makedirs(target)
+        out = json.loads(self.chrono("restore", name, os.path.join(self.home, "Documents"), "--to", target).stdout)
+        self.assertTrue(out["ok"])
+        self.assertEqual(sorted(os.listdir(os.path.join(target, "Documents"))), ["notes.md", "report.txt"])
+
+    def test_versions_finds_changes(self):
+        path = os.path.join(self.home, "Documents/report.txt")
+        self.backup()                    # v1 "first draft"
+        self.backup()                    # still v1
+        self.write("Documents/report.txt", "v2 longer text")
+        self.backup()                    # v2
+        self.write("Documents/report.txt", "v3 is the newest one")
+        out = json.loads(self.chrono("versions", path).stdout)
+        # [now=v3, v2, v1, v1]: v2 starts at 1 and v1 at 2.
+        self.assertEqual(out["count"], 4)
+        self.assertEqual(out["changes"], [1, 2])
+
+    def test_list_json(self):
+        a = self.backup()
+        b = self.backup()
+        out = json.loads(self.chrono("list", "--json").stdout)
+        self.assertEqual([s["id"] for s in out["snapshots"]], [b, a])
+        entry = out["snapshots"][0]
+        self.assertEqual(engine.path_in(entry, os.path.join(self.home, "Documents")),
+                         self.in_snap(b, "Documents"))
+
+
+class LocalSnapshotTests(unittest.TestCase):
+    """snapper's JSON, as `snapper --jsonout -c home list` prints it."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="chrono-local-")
+        self.saved = (engine.snapper_json, engine.local_subvolume)
+        for n in (3, 4):
+            os.makedirs(os.path.join(self.tmp, ".snapshots", str(n), "snapshot", "you"))
+        listing = {"home": [
+            {"number": 0, "date": "", "description": "current"},
+            {"number": 3, "date": "2026-12-08 13:00:01", "description": "timeline"},
+            {"number": 4, "date": "2026-12-08 14:00:02", "description": "timeline"},
+            {"number": 5, "date": "2026-12-08 15:00:00", "description": "unreadable"},
+        ]}
+        engine.snapper_json = lambda args, timeout=20: listing if args[0] == "list" else {"SUBVOLUME": self.tmp}
+        engine.local_subvolume = lambda: self.tmp
+
+    def tearDown(self):
+        engine.snapper_json, engine.local_subvolume = self.saved
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_readable_snapshots_become_entries(self):
+        entries = engine.local_entries()
+        self.assertEqual([e["id"] for e in entries], ["local-3", "local-4"])
+        e = entries[1]
+        self.assertEqual(e["kind"], "local")
+        self.assertEqual(engine.path_in(e, self.tmp + "/you/notes.txt"),
+                         os.path.join(self.tmp, ".snapshots", "4", "snapshot", "you", "notes.txt"))
+        self.assertEqual(dt.datetime.fromtimestamp(e["time"]).strftime("%H:%M"), "14:00")
+
+
+class LocalDisableTests(unittest.TestCase):
+    """Turning local snapshots off, with every command recorded instead of run."""
+
+    def setUp(self):
+        self.calls = []
+        self.saved = {k: getattr(engine, k) for k in ("run", "local_subvolume", "local_entries", "confirm_delete",
+                                                       "local_status", "update_state")}
+        state = {"tmp": tempfile.mkdtemp(prefix="chrono-disable-")}
+        self.tmp = state["tmp"]
+
+        def fake_run(cmd, timeout=30, check=False):
+            self.calls.append(cmd)
+            out = ""
+            if cmd[-1] == "list-configs":
+                out = "config,subvolume\nroot,/\n"
+            elif cmd[-1] == "get-config":
+                out = json.dumps({"TIMELINE_CREATE": "no"})
+            return subprocess.CompletedProcess(cmd, 0, out, "")
+
+        engine.run = fake_run
+        engine.local_subvolume = lambda: "/home"
+        engine.local_entries = lambda: [{"id": "local-%d" % n} for n in range(3)]
+        engine.local_status = lambda: {"available": True, "enabled": False}
+        engine.update_state = lambda **kw: {}
+        self.answer = None
+        engine.confirm_delete = lambda count: self.answer
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            setattr(engine, k, v)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def commands(self):
+        return [" ".join(c[1:]) if c[0] == "sudo" else " ".join(c) for c in self.calls]
+
+    def test_keep_only_stops_new_snapshots(self):
+        self.answer = False
+        self.assertEqual(engine.main(["local", "disable"]), 0)
+        self.assertEqual(self.commands(), ["snapper -c home set-config TIMELINE_CREATE=no"])
+
+    def test_delete_removes_config_and_timer(self):
+        self.answer = True
+        self.assertEqual(engine.main(["local", "disable"]), 0)
+        cmds = self.commands()
+        self.assertIn("snapper -c home delete-config", cmds)
+        self.assertIn("systemctl disable --now snapper-timeline.timer", cmds)
+        self.assertNotIn("snapper -c home set-config TIMELINE_CREATE=no", cmds)
+
+    def test_flags_skip_the_question(self):
+        self.answer = True  # would delete if it were asked
+        engine.main(["local", "disable", "--keep"])
+        self.assertEqual(self.commands(), ["snapper -c home set-config TIMELINE_CREATE=no"])
+        self.calls.clear()
+        self.answer = False
+        engine.main(["local", "disable", "--delete"])
+        self.assertIn("snapper -c home delete-config", self.commands())
+
+    def test_no_terminal_keeps_them(self):
+        self.answer = None
+        engine.main(["local", "disable"])
+        self.assertEqual(self.commands(), ["snapper -c home set-config TIMELINE_CREATE=no"])
+
+    def test_timer_stays_when_another_config_uses_it(self):
+        def fake_run(cmd, timeout=30, check=False):
+            self.calls.append(cmd)
+            out = "config,subvolume\nroot,/\n" if cmd[-1] == "list-configs" else json.dumps({"TIMELINE_CREATE": "yes"})
+            return subprocess.CompletedProcess(cmd, 0, out, "")
+        engine.run = fake_run
+        engine.main(["local", "disable", "--delete"])
+        self.assertNotIn("systemctl disable --now snapper-timeline.timer", self.commands())
+
+    def test_not_set_up(self):
+        engine.local_subvolume = lambda: None
+        self.assertEqual(engine.main(["local", "disable"]), 0)
+        self.assertEqual(self.calls, [])
+
+
+class LanguageTests(unittest.TestCase):
+    """The engine's words come from the plugin's i18n catalogs, in the
+    language picked under Setup > Region > Language, as the bar's do."""
+
+    def setUp(self):
+        self.saved = engine.LANGUAGE_FILE
+        self.tmp = tempfile.mkdtemp(prefix="chrono-lang-")
+        engine.LANGUAGE_FILE = os.path.join(self.tmp, "language")
+
+    def tearDown(self):
+        engine.LANGUAGE_FILE = self.saved
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def use(self, code):
+        with open(engine.LANGUAGE_FILE, "w") as f:
+            f.write(code + "\n")
+
+    def test_follows_the_omarchy_language(self):
+        self.use("zh-CN")
+        self.assertEqual(engine.msg("cli.auto.off"), "自动备份已关闭。")
+        self.use("en")
+        self.assertEqual(engine.msg("cli.auto.off"), "Automatic backups are off.")
+
+    def test_untranslated_languages_fall_back_to_english(self):
+        for code in ("da", "zh-TW", "", "not a code"):
+            self.use(code)
+            self.assertEqual(engine.msg("cli.auto.off"), "Automatic backups are off.", code)
+        os.remove(engine.LANGUAGE_FILE)
+        self.assertEqual(engine.language(), "en")
+
+    def test_holes_and_plurals(self):
+        self.use("en")
+        self.assertEqual(engine.msg("cli.notify.overdue.title", 1, count=1), "No backup for 1 day")
+        self.assertEqual(engine.msg("cli.notify.overdue.title", 12, count=12), "No backup for 12 days")
+        self.assertEqual(engine.msg("cli.status.backingUp", 40), "backing up, 40%")
+        self.assertEqual(engine.msg("no.such.key"), "no.such.key")
+        self.use("zh-CN")
+        self.assertEqual(engine.msg("cli.notify.pruned.body", 3, "Disk", count=3),
+                         "为腾出空间，已删除 Disk 上最早的 3 个备份。")
+
+    def test_plural_rules_match_the_shell(self):
+        cases = {("en", 1): "one", ("en", 0): "other", ("zh-CN", 1): "other", ("fr", 0): "one",
+                 ("ru", 21): "one", ("ru", 3): "few", ("ru", 11): "many", ("ar", 2): "two", ("pl", 5): "many"}
+        for (code, n), form in cases.items():
+            self.assertEqual(engine.plural_category(code, n), form, (code, n))
+
+    def test_status_lines_up_in_chinese(self):
+        self.use("zh-CN")
+        env = dict(os.environ, OMARCHY_LANGUAGE_FILE=engine.LANGUAGE_FILE,
+                   CHRONO_CONFIG_DIR=os.path.join(self.tmp, "config"), CHRONO_STATE_DIR=os.path.join(self.tmp, "state"),
+                   CHRONO_NO_LOCAL="1", CHRONO_NO_NOTIFY="1")
+        out = subprocess.run([sys.executable, CHRONO, "status"], env=env, capture_output=True, text=True,
+                             timeout=60).stdout.splitlines()
+        self.assertEqual(out[0], "备份磁盘：  未选择（运行：chrono setup <磁盘或文件夹>）")
+        self.assertEqual(out[1], "自动备份：  已开启，每 60 分钟一次")
+
+
+class CatalogTests(unittest.TestCase):
+    """Every catalog says everything English says, with the same holes, so a
+    language never shows a raw key or drops a number."""
+
+    @staticmethod
+    def load(name):
+        with open(os.path.join(I18N, name), encoding="utf-8") as f:
+            return json.load(f)
+
+    @staticmethod
+    def holes(entry):
+        forms = entry.values() if isinstance(entry, dict) else [entry]
+        return set().union(*(re.findall(r"%\d", form) for form in forms))
+
+    def test_catalogs_match_english(self):
+        en = self.load("en.json")
+        others = sorted(n for n in os.listdir(I18N) if n.endswith(".json") and n != "en.json")
+        self.assertIn("zh-CN.json", others)
+        for name in others:
+            with self.subTest(name):
+                other = self.load(name)
+                self.assertEqual(sorted(set(en) - set(other)), [], "missing")
+                self.assertEqual(sorted(set(other) - set(en)), [], "not in en.json")
+                for key, entry in other.items():
+                    if isinstance(entry, dict):
+                        self.assertIn("other", entry, key)
+                    self.assertEqual(self.holes(entry), self.holes(en[key]), key)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "chrono",
+  "name": "Chrono",
+  "version": "1.0.0",
+  "license": "MIT",
+  "description": "Hourly, browsable backups to an external disk, modeled on Apple's Time Machine: a bar icon with Back Up Now, and a fullscreen browser to step back in time and restore files. Not affiliated with Apple Inc.",
+  "kinds": ["bar-widget", "overlay"],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml",
+    "overlay": "Browser.qml"
+  },
+  "barWidget": {
+    "displayName": "Chrono",
+    "description": "Backup status, Back Up Now, the backup disk, and the way into your backups.",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

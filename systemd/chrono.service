@@ -1,0 +1,11 @@
+[Unit]
+Description=Chrono: back up when a backup is due
+Documentation=man:rsync(1)
+
+[Service]
+Type=oneshot
+ExecStart="@CHRONO@" tick
+# Backups run in the background without getting in the way, as Time Machine's do.
+Nice=10
+IOSchedulingClass=idle
+TimeoutStopSec=60
