@@ -106,9 +106,10 @@ chrono browse [folder]     # open the browser
 By default Chrono leaves out what can be downloaded or rebuilt again: `~/.cache`, the trash, container
 images, npm and cargo download caches, and the like.
 
-Folder restores require atomic no-replace rename support. Replace also needs to be able to move
-the confirmed item to your home trash without copying it across filesystems. If Replace is not
-available on a destination, use Keep Both or restore to another location.
+Folder restores require atomic no-replace rename support. Replace sends the confirmed item to
+the home trash when it can do so atomically, or to the destination volume's freedesktop trash
+(`.Trash/<uid>` or `.Trash-<uid>`). If no safe trash is available, use Keep Both or restore
+to another location.
 
 If an upgrade reports an old local snapshot record without a subvolume ID, run
 `chrono local adopt-legacy` **only if you know Chrono created the current Snapper config**.
