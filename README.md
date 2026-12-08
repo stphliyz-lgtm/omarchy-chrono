@@ -108,8 +108,9 @@ images, npm and cargo download caches, and the like.
 
 Folder restores require atomic no-replace rename support. Replace sends the confirmed item to
 the home trash when it can do so atomically, or to the destination volume's freedesktop trash
-(`.Trash/<uid>` or `.Trash-<uid>`). If no safe trash is available, use Keep Both or restore
-to another location.
+(`.Trash/<uid>` or `.Trash-<uid>`). On shared volumes Chrono rejects symlinked trash directories
+and uses the same open directories for writing metadata, moving the item, and rolling back.
+If no safe trash is available, use Keep Both or restore to another location.
 
 If an upgrade reports an old local snapshot record without a subvolume ID, run
 `chrono local adopt-legacy` **only if you know Chrono created the current Snapper config**.
