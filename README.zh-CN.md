@@ -24,16 +24,33 @@
 | 本地快照 | `chrono local enable`：btrfs + snapper 每小时给 /home 做快照（需要 sudo） |
 | 很久没备份时提醒 | 超过 10 天没备份会发通知 |
 
+## 依赖
+
+- Omarchy 4.5 或更新版本
+- `rsync`、`python`（3.9+，只用标准库）和 `udisks2`，Omarchy 都自带
+- 一块 ext4 或 btrfs 格式的外接磁盘
+- 可选，仅本地快照需要：`btrfs-progs`、`snapper` 和 `sudo`，并且 `/home` 在 btrfs 上
+
 ## 安装
 
 ```bash
+omarchy plugin add https://github.com/stphliyz-lgtm/omarchy-chrono
 ~/.config/omarchy/plugins/chrono/install.sh
 ```
 
-这一步会安装 `chrono` 命令（链接到 `~/.local/bin`）和 systemd 用户定时器，并把图标放到顶栏右侧。
-然后点顶栏的图标，选择一块备份磁盘（需要 ext4 或 btrfs 格式，和时间机器一样，exFAT/NTFS 不行）。
+第一条命令下载插件。第二条安装 `chrono` 命令（链接到 `~/.local/bin`）和 systemd 用户定时器，并把图标放到
+顶栏右侧（加 `--no-bar` 则不动顶栏）。然后点顶栏的图标，选择一块备份磁盘（需要 ext4 或 btrfs 格式，和时间机器
+一样，exFAT/NTFS 不行）。
 
-卸载：`uninstall.sh`（备份盘上已有的备份和设置都会保留）。
+## 卸载
+
+```bash
+~/.config/omarchy/plugins/chrono/uninstall.sh
+omarchy plugin remove chrono
+```
+
+第一条命令移除定时器、`chrono` 命令和顶栏图标，第二条删除插件文件夹。备份盘上已有的备份和
+`~/.config/chrono` 里的设置都会保留。如果开过本地快照，先运行 `chrono local disable`。
 
 ## 使用
 

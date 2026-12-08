@@ -25,17 +25,35 @@ disk, and you can step back in time to browse your files as they were at any mom
 | Local snapshots | `chrono local enable`: hourly btrfs + snapper snapshots of /home (needs sudo) |
 | Reminds you when backups stop | Notifies you after 10 days without a backup |
 
+## Requirements
+
+- Omarchy 4.5 or newer
+- `rsync`, `python` (3.9+, standard library only) and `udisks2`, all of which Omarchy ships
+- An external disk formatted as ext4 or btrfs
+- Optional, for local snapshots only: `btrfs-progs`, `snapper` and `sudo`, with `/home` on btrfs
+
 ## Installing
 
 ```bash
+omarchy plugin add https://github.com/stphliyz-lgtm/omarchy-chrono
 ~/.config/omarchy/plugins/chrono/install.sh
 ```
 
-This installs the `chrono` command (linked into `~/.local/bin`) and the systemd user timer, and puts
-the icon at the right of the bar. Then click the icon and choose a backup disk. It must be formatted as
-ext4 or btrfs; as with Time Machine, exFAT and NTFS won't do.
+The first command downloads the plugin. The second installs the `chrono` command (linked into
+`~/.local/bin`) and the systemd user timer, and puts the icon at the right of the bar (pass `--no-bar` to
+leave the bar alone). Then click the icon and choose a backup disk. It must be formatted as ext4 or btrfs;
+as with Time Machine, exFAT and NTFS won't do.
 
-To uninstall, run `uninstall.sh`. The backups on the backup disk and your settings are kept.
+## Uninstalling
+
+```bash
+~/.config/omarchy/plugins/chrono/uninstall.sh
+omarchy plugin remove chrono
+```
+
+The first command removes the timer, the `chrono` command and the bar icon; the second deletes the plugin
+folder. The backups on the backup disk and your settings in `~/.config/chrono` are kept. If you turned on
+local snapshots, run `chrono local disable` first.
 
 ## Using it
 

@@ -3,6 +3,7 @@
   "id": "chrono",
   "name": "Chrono",
   "version": "1.0.0",
+  "author": "stphliyz-lgtm",
   "license": "MIT",
   "description": "Hourly, browsable backups to an external disk, modeled on Apple's Time Machine: a bar icon with Back Up Now, and a fullscreen browser to step back in time and restore files. Not affiliated with Apple Inc.",
   "kinds": ["bar-widget", "overlay"],
