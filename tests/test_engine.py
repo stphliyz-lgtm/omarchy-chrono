@@ -45,7 +45,8 @@ os.environ["OMARCHY_LANGUAGE_FILE"] = os.path.join(_lang_dir, "language")
 atexit.register(shutil.rmtree, _lang_dir, True)
 
 engine = load_module()
-I18N = os.path.join(os.path.dirname(HERE), "i18n")
+OWNS_LOCAL_CONFIG = engine.owns_local_config
+I18N =os.path.join(os.path.dirname(HERE), "i18n")
 
 
 def read(path):
@@ -322,6 +323,36 @@ class RestoreTests(EngineTestCase):
         trashed = os.listdir(os.path.join(self.home, ".local/share/Trash/files"))
         self.assertIn("report.txt", trashed)
 
+    def leftovers(self, folder):
+        return [n for n in os.listdir(folder) if n.startswith(".chrono-restore-")]
+
+    def test_partial_restore_changes_nothing(self):
+        name = self.backup()
+        unreadable = self.in_snap(name, "Documents/notes.md")
+        os.chmod(unreadable, 0)
+        self.write("Documents/report.txt", "rewritten")
+        res = self.chrono("restore", name, os.path.join(self.home, "Documents"), "--mode", "replace", check=False)
+        self.assertEqual(res.returncode, 1)
+        out = json.loads(res.stdout)
+        self.assertFalse(out["ok"])
+        self.assertIn("nothing was changed", out["error"])
+        # The current folder stays as it was, nothing went to the trash, and no half copy is left behind.
+        self.assertEqual(read(os.path.join(self.home, "Documents/report.txt")), "rewritten")
+        self.assertFalse(os.path.exists(os.path.join(self.home, ".local/share/Trash/files/Documents")))
+        self.assertEqual(self.leftovers(self.home), [])
+
+    def test_replace_folder_swaps_it_whole(self):
+        name = self.backup()
+        self.write("Documents/report.txt", "rewritten")
+        self.write("Documents/new.txt", "new")
+        out = json.loads(self.chrono("restore", name, os.path.join(self.home, "Documents"), "--mode", "replace").stdout)
+        self.assertTrue(out["ok"])
+        self.assertEqual(sorted(os.listdir(os.path.join(self.home, "Documents"))), ["notes.md", "report.txt"])
+        self.assertEqual(read(os.path.join(self.home, "Documents/report.txt")), "first draft")
+        trashed = os.path.join(self.home, ".local/share/Trash/files/Documents")
+        self.assertEqual(read(os.path.join(trashed, "new.txt")), "new")
+        self.assertEqual(self.leftovers(self.home), [])
+
     def test_restore_folder_elsewhere(self):
         name = self.backup()
         target = os.path.join(self.tmp, "restored")
@@ -352,6 +383,44 @@ class RestoreTests(EngineTestCase):
                          self.in_snap(b, "Documents"))
 
 
+class TrashTests(unittest.TestCase):
+    """The trash round trip a replacing restore relies on to undo itself."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="chrono-trash-")
+        self.saved_home = engine.HOME
+        engine.HOME = self.tmp
+        os.environ["CHRONO_NO_GIO"] = "1"
+
+    def tearDown(self):
+        engine.HOME = self.saved_home
+        os.environ.pop("CHRONO_NO_GIO", None)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_put_back_undoes_move_to_trash(self):
+        path = os.path.join(self.tmp, "Documents", "report.txt")
+        os.makedirs(os.path.dirname(path))
+        with open(path, "w") as f:
+            f.write("draft")
+        trashed = engine.move_to_trash(path)
+        self.assertFalse(os.path.exists(path))
+        self.assertEqual(engine.trashed_copy(path), trashed)
+        self.assertTrue(engine.put_back(path, trashed))
+        self.assertEqual(read(path), "draft")
+        self.assertEqual(os.listdir(os.path.join(self.tmp, ".local/share/Trash/info")), [])
+
+    def test_put_back_never_overwrites(self):
+        path = os.path.join(self.tmp, "a.txt")
+        with open(path, "w") as f:
+            f.write("old")
+        trashed = engine.move_to_trash(path)
+        with open(path, "w") as f:
+            f.write("something new")
+        self.assertFalse(engine.put_back(path, trashed))
+        self.assertEqual(read(path), "something new")
+        self.assertFalse(engine.put_back(path, None))
+
+
 class LocalSnapshotTests(unittest.TestCase):
     """snapper's JSON, as `snapper --jsonout -c home list` prints it."""
 
@@ -368,9 +437,12 @@ class LocalSnapshotTests(unittest.TestCase):
         ]}
         engine.snapper_json = lambda args, timeout=20: listing if args[0] == "list" else {"SUBVOLUME": self.tmp}
         engine.local_subvolume = lambda: self.tmp
+        self.owned = True
+        engine.owns_local_config = lambda: self.owned
 
     def tearDown(self):
         engine.snapper_json, engine.local_subvolume = self.saved
+        engine.owns_local_config = OWNS_LOCAL_CONFIG
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_readable_snapshots_become_entries(self):
@@ -382,27 +454,42 @@ class LocalSnapshotTests(unittest.TestCase):
                          os.path.join(self.tmp, ".snapshots", "4", "snapshot", "you", "notes.txt"))
         self.assertEqual(dt.datetime.fromtimestamp(e["time"]).strftime("%H:%M"), "14:00")
 
+    def test_a_config_chrono_did_not_make_is_not_shown(self):
+        self.owned = False
+        self.assertEqual(engine.local_entries(), [])
 
-class LocalDisableTests(unittest.TestCase):
-    """Turning local snapshots off, with every command recorded instead of run."""
+
+class LocalSnapperTests(unittest.TestCase):
+    """Turning local snapshots on and off, with every command recorded instead
+    of run. Omarchy's own "root" config is there from the start; snapper's
+    timeline timer is off and its cleanup timer on, as Omarchy leaves them."""
 
     def setUp(self):
         self.calls = []
         self.saved = {k: getattr(engine, k) for k in ("run", "local_subvolume", "local_entries", "confirm_delete",
-                                                       "local_status", "update_state")}
-        state = {"tmp": tempfile.mkdtemp(prefix="chrono-disable-")}
-        self.tmp = state["tmp"]
+                                                       "local_status", "update_state", "mount_info", "CONFIG_DIR")}
+        self.tmp = tempfile.mkdtemp(prefix="chrono-local-")
+        engine.CONFIG_DIR = self.tmp
+        self.configs = [("root", "/")]
+        self.settings = {"root": {"TIMELINE_CREATE": "no", "NUMBER_CLEANUP": "yes"}}
+        self.timers = {"snapper-timeline.timer": ("disabled", "inactive"),
+                       "snapper-cleanup.timer": ("enabled", "active")}
 
         def fake_run(cmd, timeout=30, check=False):
             self.calls.append(cmd)
             out = ""
             if cmd[-1] == "list-configs":
-                out = "config,subvolume\nroot,/\n"
+                out = "config,subvolume\n" + "".join("%s,%s\n" % c for c in self.configs)
             elif cmd[-1] == "get-config":
-                out = json.dumps({"TIMELINE_CREATE": "no"})
+                out = json.dumps(self.settings.get(cmd[cmd.index("-c") + 1], {}))
+            elif cmd[:2] == ["systemctl", "is-enabled"]:
+                out = self.timers[cmd[-1]][0] + "\n"
+            elif cmd[:2] == ["systemctl", "is-active"]:
+                out = self.timers[cmd[-1]][1] + "\n"
             return subprocess.CompletedProcess(cmd, 0, out, "")
 
         engine.run = fake_run
+        engine.mount_info = lambda path: {"fstype": "btrfs", "target": "/home"}
         engine.local_subvolume = lambda: "/home"
         engine.local_entries = lambda: [{"id": "local-%d" % n} for n in range(3)]
         engine.local_status = lambda: {"available": True, "enabled": False}
@@ -416,43 +503,101 @@ class LocalDisableTests(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def commands(self):
-        return [" ".join(c[1:]) if c[0] == "sudo" else " ".join(c) for c in self.calls]
+        """The commands that change something, without sudo."""
+        looks = (["systemctl", "is-enabled"], ["systemctl", "is-active"])
+        return [" ".join(c[1:]) if c[0] == "sudo" else " ".join(c) for c in self.calls
+                if c[-1] not in ("list-configs", "get-config") and c[:2] not in looks]
 
-    def test_keep_only_stops_new_snapshots(self):
+    def set_up_by_chrono(self, timers=None, before=("root",)):
+        """As `chrono local enable` leaves things: its own config, recorded."""
+        if timers is None:
+            timers = {"snapper-timeline.timer": {"enabled": False, "active": False}}
+        engine.save_local_record({"config": "home", "subvolume": "/home", "configsBefore": list(before),
+                                  "timers": timers})
+        self.configs.append(("home", "/home"))
+
+    def test_enable_makes_its_own_config_and_turns_on_only_what_is_off(self):
+        self.assertEqual(engine.main(["local", "enable"]), 0)
+        cmds = self.commands()
+        self.assertEqual(cmds[0], "snapper -c home create-config /home")
+        self.assertTrue(cmds[1].startswith("snapper -c home set-config TIMELINE_CREATE=yes"))
+        self.assertIn("systemctl enable --now snapper-timeline.timer", cmds)
+        self.assertNotIn("systemctl enable --now snapper-cleanup.timer", cmds)
+        record = engine.load_local_record()
+        self.assertEqual(record["config"], "home")
+        self.assertEqual(record["configsBefore"], ["root"])
+        self.assertEqual(record["timers"], {"snapper-timeline.timer": {"enabled": False, "active": False}})
+
+    def test_enable_refuses_a_config_it_did_not_make(self):
+        self.configs.append(("home", "/home"))
+        self.assertEqual(engine.main(["local", "enable"]), 1)
+        self.assertEqual(self.commands(), [])
+        self.assertEqual(engine.load_local_record(), {})
+
+    def test_enable_refuses_a_home_another_config_covers(self):
+        self.configs.append(("mine", "/home"))
+        self.assertEqual(engine.main(["local", "enable"]), 1)
+        self.assertEqual(self.commands(), [])
+
+    def test_enable_again_keeps_the_first_record_of_the_timers(self):
+        self.set_up_by_chrono()
+        self.timers["snapper-timeline.timer"] = ("enabled", "active")
+        self.assertEqual(engine.main(["local", "enable"]), 0)
+        self.assertNotIn("snapper -c home create-config /home", self.commands())
+        self.assertEqual(engine.load_local_record()["timers"],
+                         {"snapper-timeline.timer": {"enabled": False, "active": False}})
+
+    def test_keep_stops_new_snapshots_and_puts_timers_back(self):
+        self.set_up_by_chrono()
         self.answer = False
         self.assertEqual(engine.main(["local", "disable"]), 0)
-        self.assertEqual(self.commands(), ["snapper -c home set-config TIMELINE_CREATE=no"])
+        self.assertEqual(self.commands(), ["snapper -c home set-config TIMELINE_CREATE=no",
+                                           "systemctl disable --now snapper-timeline.timer"])
+        record = engine.load_local_record()
+        self.assertEqual((record["config"], record["timers"]), ("home", {}))
 
-    def test_delete_removes_config_and_timer(self):
+    def test_delete_removes_config_and_puts_timers_back(self):
+        self.set_up_by_chrono()
         self.answer = True
         self.assertEqual(engine.main(["local", "disable"]), 0)
-        cmds = self.commands()
-        self.assertIn("snapper -c home delete-config", cmds)
-        self.assertIn("systemctl disable --now snapper-timeline.timer", cmds)
-        self.assertNotIn("snapper -c home set-config TIMELINE_CREATE=no", cmds)
+        self.assertEqual(self.commands(), ["snapper -c home delete-config",
+                                           "systemctl disable --now snapper-timeline.timer"])
+        self.assertEqual(engine.load_local_record(), {})
+
+    def test_timers_that_were_on_stay_on(self):
+        self.set_up_by_chrono(timers={})
+        engine.main(["local", "disable", "--delete"])
+        self.assertEqual(self.commands(), ["snapper -c home delete-config"])
+
+    def test_timer_stays_when_a_newer_config_uses_it(self):
+        self.set_up_by_chrono()
+        self.configs.append(("work", "/srv"))
+        self.settings["work"] = {"TIMELINE_CREATE": "yes"}
+        engine.main(["local", "disable", "--delete"])
+        self.assertEqual(self.commands(), ["snapper -c home delete-config"])
+
+    def test_refuses_to_turn_off_a_config_it_did_not_make(self):
+        self.configs.append(("home", "/home"))
+        self.answer = True
+        self.assertEqual(engine.main(["local", "disable", "--delete"]), 1)
+        self.assertEqual(self.commands(), [])
 
     def test_flags_skip_the_question(self):
+        self.set_up_by_chrono()
         self.answer = True  # would delete if it were asked
         engine.main(["local", "disable", "--keep"])
-        self.assertEqual(self.commands(), ["snapper -c home set-config TIMELINE_CREATE=no"])
+        self.assertEqual(self.commands()[0], "snapper -c home set-config TIMELINE_CREATE=no")
         self.calls.clear()
         self.answer = False
         engine.main(["local", "disable", "--delete"])
         self.assertIn("snapper -c home delete-config", self.commands())
 
     def test_no_terminal_keeps_them(self):
+        self.set_up_by_chrono()
         self.answer = None
         engine.main(["local", "disable"])
-        self.assertEqual(self.commands(), ["snapper -c home set-config TIMELINE_CREATE=no"])
-
-    def test_timer_stays_when_another_config_uses_it(self):
-        def fake_run(cmd, timeout=30, check=False):
-            self.calls.append(cmd)
-            out = "config,subvolume\nroot,/\n" if cmd[-1] == "list-configs" else json.dumps({"TIMELINE_CREATE": "yes"})
-            return subprocess.CompletedProcess(cmd, 0, out, "")
-        engine.run = fake_run
-        engine.main(["local", "disable", "--delete"])
-        self.assertNotIn("systemctl disable --now snapper-timeline.timer", self.commands())
+        self.assertEqual(self.commands()[0], "snapper -c home set-config TIMELINE_CREATE=no")
+        self.assertNotIn("snapper -c home delete-config", self.commands())
 
     def test_not_set_up(self):
         engine.local_subvolume = lambda: None

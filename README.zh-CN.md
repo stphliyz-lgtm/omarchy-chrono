@@ -42,6 +42,9 @@ omarchy plugin add https://github.com/stphliyz-lgtm/omarchy-chrono
 顶栏右侧（加 `--no-bar` 则不动顶栏）。然后点顶栏的图标，选择一块备份磁盘（需要 ext4 或 btrfs 格式，和时间机器
 一样，exFAT/NTFS 不行）。
 
+`install.sh` 只替换它自己放的文件。如果别的工具或你自己已经在 `~/.local/bin` 放了 `chrono` 命令，或者已有
+`chrono.service`、`chrono.timer`、`chrono-backup.service` 这几个用户单元，它不会做任何改动，并告诉你是哪个路径挡住了。
+
 ## 卸载
 
 ```bash
@@ -50,7 +53,8 @@ omarchy plugin remove chrono
 ```
 
 第一条命令移除定时器、`chrono` 命令和顶栏图标，第二条删除插件文件夹。备份盘上已有的备份和
-`~/.config/chrono` 里的设置都会保留。如果开过本地快照，先运行 `chrono local disable`。
+`~/.config/chrono` 里的设置都会保留，这些路径上不是 Chrono 放的东西也不会动。如果开过本地快照，先运行
+`chrono local disable`。
 
 ## 使用
 
@@ -86,6 +90,8 @@ chrono auto on|off         # 自动备份开关
 chrono local enable        # 本地快照（btrfs + snapper，需要 sudo）
 chrono local disable       # 关闭本地快照，并询问是否同时删除已有快照（默认保留）
                            # --delete 直接删除（连同 snapper 的 home 配置），--keep 直接保留
+                           # Chrono 只用自己建的 home 配置，不会接管或删除别人建的；
+                           # 关闭时把 snapper 的定时器恢复成开启前的样子
 chrono browse [文件夹]      # 打开浏览界面
 ```
 
@@ -109,7 +115,8 @@ chrono browse [文件夹]      # 打开浏览界面
 - `BarWidget.qml` — 顶栏图标和面板；`Browser.qml` + `TimeTravel.qml` — 全屏浏览界面
 - `ChronoState.qml` — 监听 `~/.local/state/chrono/status.json`（引擎写，界面读，不轮询）
 - `Model.js` — 纯函数；`i18n/` — 界面和命令行的文字（英文、简体中文）
-- `systemd/` — 定时器和服务；`tests/` — `python3 -m unittest discover -s tests`、`node --test tests/model.test.mjs`
+- `systemd/` — 定时器和服务，以及 `owned.sh`（`install.sh` 和 `uninstall.sh` 靠它只动 Chrono 自己放的文件）
+- `tests/` — `python3 -m unittest discover -s tests`、`node --test tests/model.test.mjs`
 - `tools/look-browser` — 离屏渲染浏览界面，开发时用
 
 开发时：shell 的插件热重载偶尔会让旧实例继续响应 IPC，改完 QML 后如果面板没变化，运行 `omarchy restart shell`。

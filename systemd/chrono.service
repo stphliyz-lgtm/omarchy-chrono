@@ -1,3 +1,4 @@
+# Installed by Chrono (chrono-managed): install.sh replaces this file and uninstall.sh removes it.
 [Unit]
 Description=Chrono: back up when a backup is due
 Documentation=man:rsync(1)

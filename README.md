@@ -44,6 +44,10 @@ The first command downloads the plugin. The second installs the `chrono` command
 leave the bar alone). Then click the icon and choose a backup disk. It must be formatted as ext4 or btrfs;
 as with Time Machine, exFAT and NTFS won't do.
 
+`install.sh` only replaces files it put there itself. If another tool or you already have a `chrono` command
+in `~/.local/bin` or a `chrono.service`, `chrono.timer` or `chrono-backup.service` user unit, it changes
+nothing and tells you which path is in the way.
+
 ## Uninstalling
 
 ```bash
@@ -52,8 +56,9 @@ omarchy plugin remove chrono
 ```
 
 The first command removes the timer, the `chrono` command and the bar icon; the second deletes the plugin
-folder. The backups on the backup disk and your settings in `~/.config/chrono` are kept. If you turned on
-local snapshots, run `chrono local disable` first.
+folder. The backups on the backup disk and your settings in `~/.config/chrono` are kept, and so is anything
+at those paths that Chrono did not put there. If you turned on local snapshots, run `chrono local disable`
+first.
 
 ## Using it
 
@@ -93,6 +98,8 @@ chrono auto on|off         # turn automatic backups on or off
 chrono local enable        # local snapshots (btrfs + snapper, needs sudo)
 chrono local disable       # turn local snapshots off, asking whether to delete the ones taken (kept by default)
                            # --delete deletes them (and snapper's home config), --keep keeps them
+                           # Chrono creates its own "home" config and never takes over or deletes one it
+                           # didn't create; turning it off puts snapper's timers back as it found them
 chrono browse [folder]     # open the browser
 ```
 
@@ -118,7 +125,8 @@ every backup); copy them out first.
 - `BarWidget.qml` — the bar icon and panel; `Browser.qml` + `TimeTravel.qml` — the fullscreen browser
 - `ChronoState.qml` — watches `~/.local/state/chrono/status.json` (the engine writes it, the interface reads it, nothing polls)
 - `Model.js` — pure functions; `i18n/` — the words of the interface and the command (English, Simplified Chinese)
-- `systemd/` — the timer and services; `tests/` — `python3 -m unittest discover -s tests`, `node --test tests/model.test.mjs`
+- `systemd/` — the timer and services, and `owned.sh`, which `install.sh` and `uninstall.sh` use to touch only what Chrono put there
+- `tests/` — `python3 -m unittest discover -s tests`, `node --test tests/model.test.mjs`
 - `tools/look-browser` — renders the browser offscreen, for development
 
 While developing: the shell's plugin hot reload sometimes leaves an old instance answering IPC. If the panel
