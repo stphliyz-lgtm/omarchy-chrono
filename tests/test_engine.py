@@ -112,7 +112,6 @@ class EngineTestCase(unittest.TestCase):
                         CHRONO_STATE_DIR=os.path.join(self.tmp, "state"),
                         CHRONO_HOSTNAME="testbox",
                         CHRONO_NO_NOTIFY="1",
-                        CHRONO_NO_GIO="1",
                         CHRONO_RESERVE_BYTES="0",
                         CHRONO_NO_LOCAL="1")
         self.write("Documents/report.txt", "first draft")
@@ -369,15 +368,14 @@ class RestoreTests(EngineTestCase):
             return res
 
         engine.run, engine.notify, engine.HOSTNAME, engine.HOME = run, lambda *a, **k: None, "testbox", self.home
-        os.environ.update(CHRONO_NO_GIO="1", CHRONO_NO_LOCAL="1")
+        os.environ["CHRONO_NO_LOCAL"] = "1"
         try:
             with contextlib.redirect_stderr(io.StringIO()):
                 return engine.restore(self.config(), name, path, **kw)
         finally:
             for k, v in saved.items():
                 setattr(engine, k, v)
-            for k in ("CHRONO_NO_GIO", "CHRONO_NO_LOCAL"):
-                os.environ.pop(k, None)
+            os.environ.pop("CHRONO_NO_LOCAL", None)
 
     def trash_is_empty(self):
         files = os.path.join(self.home, ".local/share/Trash/files")
@@ -431,6 +429,68 @@ class RestoreTests(EngineTestCase):
         self.assertTrue(out["ok"])
         self.assertEqual(read(path), "first draft")
 
+    def replace_during_capture(self, blocked=False):
+        name = self.backup()
+        path = self.write("Documents/report.txt", "confirmed")
+        original = path + ".original"
+        rename = engine.rename_no_replace
+
+        def race(src, dst):
+            if src == path:
+                os.rename(path, original)
+                self.write("Documents/report.txt", "unconfirmed")
+                rename(src, dst)
+                if blocked:
+                    self.write("Documents/report.txt", "arrived after capture")
+            else:
+                rename(src, dst)
+
+        engine.rename_no_replace = race
+        try:
+            out, code = self.restore_racing(name, path, lambda: None, mode="replace")
+        finally:
+            engine.rename_no_replace = rename
+        self.assertTrue(self.trash_is_empty())
+        self.assertEqual(read(original), "confirmed")
+        return path, out, code
+
+    def test_replace_checks_the_item_actually_moved(self):
+        path, out, code = self.replace_during_capture()
+        self.assertEqual(code, engine.EXIT_CONFLICT)
+        self.assertEqual(out["fingerprint"], engine.fingerprint(path))
+        self.assertEqual(read(path), "unconfirmed")
+        self.assertEqual(self.leftovers(os.path.dirname(path)), [])
+
+    def test_replace_keeps_unconfirmed_item_when_rollback_is_blocked(self):
+        path, out, code = self.replace_during_capture(blocked=True)
+        self.assertEqual(code, 1)
+        self.assertEqual(read(path), "arrived after capture")
+        parent = os.path.dirname(path)
+        stage, = self.leftovers(parent)
+        held = os.path.join(parent, stage, "previous")
+        self.assertIn(held, out["error"])
+        self.assertEqual(read(held), "unconfirmed")
+
+    def test_replace_puts_back_confirmed_item_if_trash_cannot_be_reached_atomically(self):
+        name = self.backup()
+        path = self.write("Documents/report.txt", "confirmed")
+        rename = engine.rename_no_replace
+
+        def cross_device(src, dst):
+            if "/Trash/files/" in dst:
+                raise OSError(engine.errno.EXDEV, os.strerror(engine.errno.EXDEV))
+            rename(src, dst)
+
+        engine.rename_no_replace = cross_device
+        try:
+            out, code = self.restore_racing(name, path, lambda: None, mode="replace")
+        finally:
+            engine.rename_no_replace = rename
+        self.assertEqual(code, 1, out)
+        self.assertEqual(read(path), "confirmed")
+        self.assertTrue(self.trash_is_empty())
+        self.assertEqual(self.leftovers(os.path.dirname(path)), [])
+
     def test_restore_folder_elsewhere(self):
         name = self.backup()
         target = os.path.join(self.tmp, "restored")
@@ -468,11 +528,9 @@ class TrashTests(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix="chrono-trash-")
         self.saved_home = engine.HOME
         engine.HOME = self.tmp
-        os.environ["CHRONO_NO_GIO"] = "1"
 
     def tearDown(self):
         engine.HOME = self.saved_home
-        os.environ.pop("CHRONO_NO_GIO", None)
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_put_back_undoes_move_to_trash(self):
@@ -480,9 +538,9 @@ class TrashTests(unittest.TestCase):
         os.makedirs(os.path.dirname(path))
         with open(path, "w") as f:
             f.write("draft")
-        trashed = engine.move_to_trash(path)
+        trashed = engine.move_to_trash(path, path)
         self.assertFalse(os.path.exists(path))
-        self.assertEqual(engine.trashed_copy(path), trashed)
+        self.assertIn("Path=" + path + "\n", read(trashed[1]))
         self.assertTrue(engine.put_back(path, trashed))
         self.assertEqual(read(path), "draft")
         self.assertEqual(os.listdir(os.path.join(self.tmp, ".local/share/Trash/info")), [])
@@ -491,7 +549,7 @@ class TrashTests(unittest.TestCase):
         path = os.path.join(self.tmp, "a.txt")
         with open(path, "w") as f:
             f.write("old")
-        trashed = engine.move_to_trash(path)
+        trashed = engine.move_to_trash(path, path)
         with open(path, "w") as f:
             f.write("something new")
         self.assertFalse(engine.put_back(path, trashed))
@@ -526,6 +584,9 @@ class PlaceTests(unittest.TestCase):
         self.assertEqual(read(dst), "restored")
         self.assertFalse(os.path.exists(src))
 
+    def test_with_renameat2(self):
+        self.assertIsNotNone(engine._renameat2())
+        self.check()
         folder = os.path.join(self.tmp, "folder")
         os.makedirs(os.path.join(folder, "inside"))
         taken = os.path.join(self.tmp, "taken")
@@ -535,13 +596,22 @@ class PlaceTests(unittest.TestCase):
         engine.place_no_replace(folder, os.path.join(self.tmp, "free"))
         self.assertTrue(os.path.isdir(os.path.join(self.tmp, "free", "inside")))
 
-    def test_with_renameat2(self):
-        self.assertIsNotNone(engine._renameat2())
-        self.check()
-
     def test_without_renameat2(self):
         engine._renameat2 = lambda: None
         self.check()
+        folder = os.path.join(self.tmp, "folder")
+        os.makedirs(os.path.join(folder, "inside"))
+        free = os.path.join(self.tmp, "free")
+        taken = os.path.join(self.tmp, "taken")
+        os.mkdir(taken)
+        inode = os.stat(taken).st_ino
+        for dst in (free, taken):
+            with self.assertRaises(OSError) as raised:
+                engine.place_no_replace(folder, dst)
+            self.assertEqual(raised.exception.errno, engine.errno.EOPNOTSUPP)
+        self.assertFalse(os.path.lexists(free))
+        self.assertEqual(os.stat(taken).st_ino, inode)
+        self.assertTrue(os.path.isdir(os.path.join(folder, "inside")))
 
 
 class LocalSnapshotTests(unittest.TestCase):
@@ -655,6 +725,54 @@ class LocalSnapperTests(unittest.TestCase):
                                   "configsBefore": list(before), "timers": timers})
         self.configs.append(("home", "/home"))
         self.uuids["/home/.snapshots"] = "uuid-1"
+
+    def set_up_legacy_record(self):
+        self.set_up_by_chrono()
+        record = engine.load_local_record()
+        del record["snapshotsUuid"]
+        engine.save_local_record(record)
+        return record
+
+    def test_legacy_recovery_preserves_timer_state_until_disable(self):
+        legacy = self.set_up_legacy_record()
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(engine.main(["local", "disable", "--keep"]), 1)
+        self.assertIn("chrono local adopt-legacy", err.getvalue())
+        self.assertEqual(engine.load_local_record(), legacy)
+        self.assertEqual(self.commands(), [])
+
+        self.assertEqual(engine.main(["local", "adopt-legacy"]), 0)
+        self.assertEqual(engine.load_local_record(), dict(legacy, snapshotsUuid="uuid-1"))
+        self.assertEqual(self.commands(), [])
+        self.assertEqual(engine.main(["local", "disable", "--keep"]), 0)
+        self.assertEqual(self.commands(), ["snapper -c home set-config TIMELINE_CREATE=no",
+                                           "systemctl disable --now snapper-timeline.timer"])
+        self.assertEqual(engine.load_local_record()["timers"], {})
+
+    def test_legacy_adoption_refuses_missing_uuid_or_wrong_subvolume(self):
+        legacy = self.set_up_legacy_record()
+        self.uuids.clear()
+        self.assertEqual(engine.main(["local", "adopt-legacy"]), 1)
+        self.configs[-1] = ("home", "/srv")
+        self.uuids["/srv/.snapshots"] = "another-uuid"
+        self.assertEqual(engine.main(["local", "adopt-legacy"]), 1)
+        self.assertEqual(engine.load_local_record(), legacy)
+        self.assertEqual(self.commands(), [])
+
+    def test_legacy_adoption_cannot_override_a_recorded_uuid(self):
+        self.set_up_by_chrono()
+        self.uuids["/home/.snapshots"] = "another-uuid"
+        record = engine.load_local_record()
+        self.assertEqual(engine.main(["local", "adopt-legacy"]), 1)
+        self.assertEqual(engine.load_local_record(), record)
+        self.assertEqual(self.commands(), [])
+
+    def test_legacy_record_with_unreadable_config_keeps_pending_timers(self):
+        legacy = self.set_up_legacy_record()
+        engine.local_subvolume = lambda: None
+        self.assertEqual(engine.main(["local", "disable"]), 1)
+        self.assertEqual(engine.load_local_record(), legacy)
+        self.assertEqual(self.commands(), [])
 
     def test_refuses_a_config_made_again_under_the_same_name(self):
         self.set_up_by_chrono()

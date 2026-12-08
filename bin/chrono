@@ -26,6 +26,7 @@ import ctypes
 import datetime as dt
 import errno
 import fcntl
+import itertools
 import json
 import os
 import re
@@ -41,7 +42,7 @@ import time
 import unicodedata
 import urllib.parse
 
-VERSION = "1.0.2"
+VERSION = "1.0.3"
 HOME = os.path.expanduser("~")
 XDG_CONFIG = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
 XDG_STATE = os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state")
@@ -1212,16 +1213,33 @@ def snapshots_uuid(subvol):
     return None
 
 
-def verify_local_config(record, configs):
-    """Raise unless the snapper config called LOCAL_CONFIG is the very one this
-    installation created: same name, same subvolume, and the same .snapshots
-    subvolume as when it was created. Called before every change to it."""
+def recorded_snapshots_uuid(record, configs):
     subvol = record.get("subvolume") or ""
     current = dict(configs).get(LOCAL_CONFIG)
     if (record.get("config") != LOCAL_CONFIG or current is None or not subvol
-            or not record.get("snapshotsUuid") or current.rstrip("/") != subvol.rstrip("/")
-            or snapshots_uuid(subvol) != record["snapshotsUuid"]):
+            or current.rstrip("/") != subvol.rstrip("/")):
         raise RuntimeError(msg("cli.error.snapperNotOurs", LOCAL_CONFIG))
+    return snapshots_uuid(subvol)
+
+
+def verify_local_config(record, configs):
+    """Verify the config and its .snapshots subvolume before changing it."""
+    uuid = recorded_snapshots_uuid(record, configs)
+    if "snapshotsUuid" not in record and uuid:
+        raise RuntimeError(msg("cli.error.snapperLegacy", LOCAL_CONFIG))
+    if not uuid or uuid != record.get("snapshotsUuid"):
+        raise RuntimeError(msg("cli.error.snapperNotOurs", LOCAL_CONFIG))
+
+
+def adopt_legacy_config():
+    record = load_local_record()
+    if record.get("config") != LOCAL_CONFIG or "snapshotsUuid" in record:
+        raise RuntimeError(msg("cli.error.snapperNotLegacy", LOCAL_CONFIG))
+    uuid = recorded_snapshots_uuid(record, snapper_configs())
+    if not uuid:
+        raise RuntimeError(msg("cli.error.snapperLegacyNoUuid", record["subvolume"]))
+    record["snapshotsUuid"] = uuid
+    save_local_record(record)
 
 
 def tidy_record(record):
@@ -1341,9 +1359,12 @@ def finish_snapper_timers():
     the record names that is gone by now is forgotten."""
     record = load_local_record()
     configs = snapper_configs()
-    if record.get("config") and LOCAL_CONFIG not in dict(configs):
-        for key in ("config", "subvolume", "snapshotsUuid"):
-            record.pop(key, None)
+    if record.get("config"):
+        if LOCAL_CONFIG in dict(configs):
+            verify_local_config(record, configs)
+        else:
+            for key in ("config", "subvolume", "snapshotsUuid"):
+                record.pop(key, None)
     failed = restore_snapper_timers(record)
     save_local_record(tidy_record(record))
     if failed:
@@ -1451,79 +1472,51 @@ def unique_name(path, label):
 
 
 def home_trash():
-    return os.path.join(HOME, ".local", "share", "Trash")
+    data = os.environ.get("XDG_DATA_HOME", "")
+    return os.path.join(data if os.path.isabs(data) else os.path.join(HOME, ".local", "share"), "Trash")
 
 
-def trashed_copy(path):
-    """Where path went in the home trash: (file, info) of its newest entry,
-    or None when it isn't there (gio puts items from other disks in that
-    disk's own trash)."""
-    info_dir = os.path.join(home_trash(), "info")
-    try:
-        names = os.listdir(info_dir)
-    except OSError:
-        return None
-    newest = None
-    for name in names:
-        if not name.endswith(".trashinfo"):
-            continue
-        info = os.path.join(info_dir, name)
-        try:
-            with open(info, encoding="utf-8", errors="replace") as f:
-                fields = dict(line.rstrip("\n").split("=", 1) for line in f if "=" in line)
-        except OSError:
-            continue
-        if urllib.parse.unquote(fields.get("Path", "")) != path:
-            continue
-        when = fields.get("DeletionDate", "")
-        if newest is None or when > newest[0]:
-            newest = (when, os.path.join(home_trash(), "files", name[:-len(".trashinfo")]), info)
-    return newest[1:] if newest else None
-
-
-def move_to_trash(path):
-    """Send path to the freedesktop trash. Returns (file, info) for where it
-    went in the home trash, so put_back can undo it, or None when only gio
-    knows where it went."""
-    gio = None if os.environ.get("CHRONO_NO_GIO") else shutil.which("gio")
-    if gio:
-        res = run([gio, "trash", "--", path], timeout=120)
-        if res.returncode == 0:
-            return trashed_copy(path)
+def move_to_trash(held, path):
+    """Trash a privately held item using its original path in the metadata."""
     files = os.path.join(home_trash(), "files")
     info = os.path.join(home_trash(), "info")
     os.makedirs(files, exist_ok=True)
     os.makedirs(info, exist_ok=True)
-    name = os.path.basename(path.rstrip("/"))
-    target = os.path.join(files, name)
-    n = 1
-    while os.path.lexists(target) or os.path.exists(os.path.join(info, os.path.basename(target) + ".trashinfo")):
-        n += 1
-        target = os.path.join(files, "%s.%d" % (name, n))
-    info_path = os.path.join(info, os.path.basename(target) + ".trashinfo")
-    with open(info_path, "w") as f:
-        f.write("[Trash Info]\nPath=%s\nDeletionDate=%s\n" % (
-            urllib.parse.quote(path), time.strftime("%Y-%m-%dT%H:%M:%S")))
-    try:
-        shutil.move(path, target)
-    except OSError:
-        with contextlib.suppress(OSError):
-            os.unlink(info_path)
-        raise
-    return target, info_path
+    base = os.path.basename(path)
+    for n in itertools.count(1):
+        name = base if n == 1 else "%s.%d" % (base, n)
+        target = os.path.join(files, name)
+        info_path = os.path.join(info, name + ".trashinfo")
+        try:
+            f = open(info_path, "x")
+        except FileExistsError:
+            continue
+        try:
+            with f:
+                f.write("[Trash Info]\nPath=%s\nDeletionDate=%s\n" % (
+                    urllib.parse.quote_from_bytes(os.fsencode(path)), time.strftime("%Y-%m-%dT%H:%M:%S")))
+            rename_no_replace(held, target)
+        except OSError as exc:
+            with contextlib.suppress(OSError):
+                os.unlink(info_path)
+            if isinstance(exc, FileExistsError):
+                continue
+            raise
+        return target, info_path
 
 
 def put_back(path, trashed):
     """Undo move_to_trash. Returns whether path is back where it was."""
-    if not trashed or os.path.lexists(path):
+    if not trashed:
         return False
     target, info = trashed
     try:
-        os.rename(target, path)
+        rename_no_replace(target, path)
     except OSError:
         return False
-    with contextlib.suppress(OSError):
-        os.unlink(info)
+    if info is not None:
+        with contextlib.suppress(OSError):
+            os.unlink(info)
     return True
 
 
@@ -1551,29 +1544,28 @@ def _renameat2():
     return fn
 
 
-def place_no_replace(src, dst):
-    """Move src to dst in one step that never replaces anything: raises
-    FileExistsError if something is at dst, even if it arrived a moment ago."""
+def rename_no_replace(src, dst):
     fn = _renameat2()
-    if fn is not None:
-        if fn(AT_FDCWD, os.fsencode(src), AT_FDCWD, os.fsencode(dst), RENAME_NOREPLACE) == 0:
-            return
+    if fn is None:
+        raise OSError(errno.ENOSYS, os.strerror(errno.ENOSYS), dst)
+    if fn(AT_FDCWD, os.fsencode(src), AT_FDCWD, os.fsencode(dst), RENAME_NOREPLACE) != 0:
         err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), dst)
+
+
+def place_no_replace(src, dst):
+    """Place a staged copy without replacing anything at dst."""
+    try:
+        rename_no_replace(src, dst)
+        return
+    except OSError as exc:
+        err = exc.errno
         if err not in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
-            raise OSError(err, os.strerror(err), dst)
-    # A filesystem without RENAME_NOREPLACE: claim the name first, with an
-    # operation that fails if it is taken.
-    if os.path.isdir(src) and not os.path.islink(src):
-        os.mkdir(dst)
-        try:
-            os.rename(src, dst)  # replaces only the empty folder just made
-        except OSError:
-            with contextlib.suppress(OSError):
-                os.rmdir(dst)
             raise
-    else:
-        os.link(src, dst, follow_symlinks=False)
-        os.unlink(src)
+        if statmod.S_ISDIR(os.lstat(src).st_mode):
+            raise OSError(errno.EOPNOTSUPP, msg("cli.error.restoreDirNoReplace"), dst) from exc
+    os.link(src, dst, follow_symlinks=False)
+    os.unlink(src)
 
 
 def restore(cfg, snapshot, live_path, to_dir=None, mode="ask", expect=None):
@@ -1608,9 +1600,8 @@ def restore(cfg, snapshot, live_path, to_dir=None, mode="ask", expect=None):
             dest = unique_name(dest, label)
         else:
             confirmed = expect or fingerprint(dest)
-            if fingerprint(dest) != confirmed:
+            if confirmed is None or fingerprint(dest) != confirmed:
                 return conflict(dest)
-    name = os.path.basename(dest)
 
     def failed(error):
         log("restoring %s from %s failed: %s" % (live_path, snapshot, error))
@@ -1627,8 +1618,9 @@ def restore(cfg, snapshot, live_path, to_dir=None, mode="ask", expect=None):
     except OSError as exc:
         return failed(exc.strerror or str(exc))
     replaced = None
+    held = None
     try:
-        staged = os.path.join(stage, name)
+        staged = os.path.join(stage, "copy")
         is_dir = os.path.isdir(src) and not os.path.islink(src)
         cmd = ["rsync", "-aH", "--no-D"]
         cmd += [src.rstrip("/") + "/", staged + "/"] if is_dir else [src, staged]
@@ -1640,15 +1632,35 @@ def restore(cfg, snapshot, live_path, to_dir=None, mode="ask", expect=None):
                 return failed(msg("cli.error.restoreIncomplete", detail))
             return failed(detail)
         trashed = None
-        if confirmed is not None and os.path.lexists(dest):
-            # Only the item the user agreed to replace goes to the trash.
-            if fingerprint(dest) != confirmed:
+        if confirmed is not None:
+            current = fingerprint(dest)
+            if current is not None and current != confirmed:
                 return conflict(dest)
+            candidate = os.path.join(stage, "previous")
             try:
-                trashed = move_to_trash(dest)
+                rename_no_replace(dest, candidate)
+            except FileNotFoundError:
+                pass
             except OSError as exc:
                 return failed(msg("cli.error.cantTrash", exc.strerror or str(exc)))
-            replaced = "trash"
+            else:
+                held = candidate
+                # Check the item the rename actually took, not a pathname
+                # that could have been swapped just before the rename.
+                if fingerprint(held) != confirmed:
+                    if not put_back(dest, (held, None)):
+                        return failed(msg("cli.error.restoreHeld", held))
+                    held = None
+                    return conflict(dest)
+                try:
+                    trashed = move_to_trash(held, dest)
+                except OSError as exc:
+                    if not put_back(dest, (held, None)):
+                        return failed(msg("cli.error.restoreHeld", held))
+                    held = None
+                    return failed(msg("cli.error.cantTrash", exc.strerror or str(exc)))
+                held = None
+                replaced = "trash"
         # Never replace what is at dest now: it may have arrived while the
         # copy was being made.
         for _ in range(20):
@@ -1669,8 +1681,9 @@ def restore(cfg, snapshot, live_path, to_dir=None, mode="ask", expect=None):
         else:
             return failed(os.strerror(errno.EEXIST))
     finally:
-        with contextlib.suppress(OSError, RuntimeError):
-            remove_tree(stage)
+        if held is None:
+            with contextlib.suppress(OSError, RuntimeError):
+                remove_tree(stage)
     log("restored %s from %s to %s" % (live_path, snapshot, dest))
     notify(msg("cli.notify.restored.title", os.path.basename(dest)),
            msg("cli.notify.restored.body", friendly_date(entry["time"])))
@@ -2040,6 +2053,14 @@ def cmd_delete(args):
 
 
 def cmd_local(args):
+    if args.action == "adopt-legacy":
+        try:
+            adopt_legacy_config()
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            print(msg("cli.local.adoptFailed", exc), file=sys.stderr)
+            return 1
+        print(msg("cli.local.adopted", LOCAL_CONFIG))
+        return 0
     if args.action == "enable":
         try:
             local_enable()
@@ -2182,7 +2203,8 @@ def main(argv=None):
     p.set_defaults(func=cmd_delete)
 
     p = sub.add_parser("local", help=msg("cli.help.local"))
-    p.add_argument("action", choices=["status", "enable", "disable"], nargs="?", default="status")
+    p.add_argument("action", choices=["status", "enable", "disable", "adopt-legacy"], nargs="?", default="status",
+                   help=msg("cli.help.localAction"))
     choice = p.add_mutually_exclusive_group()
     choice.add_argument("--delete", action="store_true", help=msg("cli.help.localDelete"))
     choice.add_argument("--keep", action="store_true", help=msg("cli.help.localKeep"))
