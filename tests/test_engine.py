@@ -436,15 +436,15 @@ class RestoreTests(EngineTestCase):
         original = path + ".original"
         rename = engine.rename_no_replace
 
-        def race(src, dst):
-            if src == path:
+        def race(src, dst, **fds):
+            if src == os.path.basename(path) and dst == "previous":
                 os.rename(path, original)
                 self.write("Documents/report.txt", "unconfirmed")
-                rename(src, dst)
+                rename(src, dst, **fds)
                 if blocked:
                     self.write("Documents/report.txt", "arrived after capture")
             else:
-                rename(src, dst)
+                rename(src, dst, **fds)
 
         engine.rename_no_replace = race
         try:
@@ -477,10 +477,11 @@ class RestoreTests(EngineTestCase):
         path = self.write("Documents/report.txt", "confirmed")
         rename = engine.rename_no_replace
 
-        def cross_device(src, dst):
-            if "/Trash/files/" in dst:
+        def cross_device(src, dst, **fds):
+            target = os.readlink("/proc/self/fd/%d" % fds["dst_dir_fd"])
+            if target.endswith("/Trash/files"):
                 raise OSError(engine.errno.EXDEV, os.strerror(engine.errno.EXDEV))
-            rename(src, dst)
+            rename(src, dst, **fds)
 
         engine.rename_no_replace = cross_device
         try:
@@ -551,6 +552,8 @@ class TrashTests(unittest.TestCase):
         env = mock.patch.dict(os.environ, HOME=self.tmp, XDG_DATA_HOME=os.path.join(self.tmp, ".local", "share"))
         env.start()
         self.addCleanup(env.stop)
+        self.dirs = contextlib.ExitStack()
+        self.addCleanup(self.dirs.close)
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -562,15 +565,25 @@ class TrashTests(unittest.TestCase):
             with mock.patch.dict(os.environ, HOME=os.path.join(self.tmp, "other"), XDG_DATA_HOME=data):
                 self.assertEqual(engine.home_trash(), os.path.join(self.tmp, "other", ".local", "share", "Trash"))
 
+    def move(self, path):
+        self.parent_fd = engine.open_directory(self.dirs, os.path.dirname(path))
+        return engine.move_to_trash(self.dirs, os.path.basename(path), self.parent_fd, path)
+
+    def put_back(self, path, trashed):
+        return engine.put_back(os.path.basename(path), trashed, dir_fd=self.parent_fd)
+
+    def trash_paths(self, trashed):
+        return tuple(os.path.join(os.readlink("/proc/self/fd/%d" % fd), name) for name, fd in trashed)
+
     def test_put_back_undoes_move_to_trash(self):
         path = os.path.join(self.tmp, "Documents", "report.txt")
         os.makedirs(os.path.dirname(path))
         with open(path, "w") as f:
             f.write("draft")
-        trashed = engine.move_to_trash(path, path)
+        trashed = self.move(path)
         self.assertFalse(os.path.exists(path))
-        self.assertIn("Path=" + path + "\n", read(trashed[1]))
-        self.assertTrue(engine.put_back(path, trashed))
+        self.assertIn("Path=" + path + "\n", read(self.trash_paths(trashed)[1]))
+        self.assertTrue(self.put_back(path, trashed))
         self.assertEqual(read(path), "draft")
         self.assertEqual(os.listdir(os.path.join(self.tmp, ".local/share/Trash/info")), [])
 
@@ -578,12 +591,12 @@ class TrashTests(unittest.TestCase):
         path = os.path.join(self.tmp, "a.txt")
         with open(path, "w") as f:
             f.write("old")
-        trashed = engine.move_to_trash(path, path)
+        trashed = self.move(path)
         with open(path, "w") as f:
             f.write("something new")
-        self.assertFalse(engine.put_back(path, trashed))
+        self.assertFalse(self.put_back(path, trashed))
         self.assertEqual(read(path), "something new")
-        self.assertFalse(engine.put_back(path, None))
+        self.assertFalse(self.put_back(path, None))
 
     def trash_on_volume(self, volume):
         path = os.path.join(volume, "original.txt")
@@ -591,7 +604,7 @@ class TrashTests(unittest.TestCase):
             f.write("original")
         with mock.patch.object(engine, "existing_device", return_value=-1), \
                 mock.patch.object(engine, "mount_info", return_value={"target": volume}):
-            trashed = engine.move_to_trash(path, path)
+            trashed = self.move(path)
         return path, trashed
 
     def test_volume_trash_uses_sticky_shared_directory_and_can_put_back(self):
@@ -601,15 +614,16 @@ class TrashTests(unittest.TestCase):
         os.chmod(shared, 0o1777)
         path, trashed = self.trash_on_volume(volume)
         private = os.path.join(shared, str(os.getuid()))
-        self.assertEqual(trashed[0], os.path.join(private, "files", "original.txt"))
+        target, info = self.trash_paths(trashed)
+        self.assertEqual(target, os.path.join(private, "files", "original.txt"))
         self.assertEqual(os.stat(private).st_mode & 0o777, 0o700)
-        self.assertIn("Path=original.txt\n", read(trashed[1]))
-        self.assertTrue(engine.put_back(path, trashed))
+        self.assertIn("Path=original.txt\n", read(info))
+        self.assertTrue(self.put_back(path, trashed))
         self.assertEqual(read(path), "original")
-        self.assertFalse(os.path.lexists(trashed[1]))
+        self.assertFalse(os.path.lexists(info))
 
     def test_volume_trash_falls_back_when_shared_trash_is_unsafe(self):
-        for unsafe in ("symlink", "nonsticky", "public-user-dir"):
+        for unsafe in ("symlink", "nonsticky", "public-user-dir", "symlink-files", "symlink-info"):
             with self.subTest(unsafe=unsafe):
                 volume = os.path.join(self.tmp, unsafe)
                 os.mkdir(volume)
@@ -621,16 +635,69 @@ class TrashTests(unittest.TestCase):
                     os.symlink(outside, shared)
                 else:
                     os.mkdir(shared)
-                    if unsafe == "public-user-dir":
+                    if unsafe != "nonsticky":
                         os.chmod(shared, 0o1777)
                         user_dir = os.path.join(shared, str(os.getuid()))
                         os.mkdir(user_dir)
-                        os.chmod(user_dir, 0o755)
+                        if unsafe == "public-user-dir":
+                            os.chmod(user_dir, 0o755)
+                        else:
+                            outside = os.path.join(volume, "outside")
+                            os.mkdir(outside, 0o700)
+                            os.symlink(outside, os.path.join(user_dir, unsafe.removeprefix("symlink-")))
                 _, trashed = self.trash_on_volume(volume)
                 private = os.path.join(volume, ".Trash-%d" % os.getuid())
-                self.assertEqual(trashed[0], os.path.join(private, "files", "original.txt"))
+                self.assertEqual(self.trash_paths(trashed)[0], os.path.join(private, "files", "original.txt"))
                 self.assertEqual(os.stat(private).st_mode & 0o777, 0o700)
 
+    def test_volume_trash_and_rollback_use_fds_after_ancestor_swap(self):
+        volume = os.path.join(self.tmp, "volume")
+        shared = os.path.join(volume, ".Trash")
+        moved = shared + "-moved"
+        outside = os.path.join(self.tmp, "outside")
+        uid = str(os.getuid())
+        os.makedirs(shared)
+        os.chmod(shared, 0o1777)
+        for component in ("files", "info"):
+            os.makedirs(os.path.join(outside, uid, component))
+        real_open = os.open
+        real_rename = engine.rename_no_replace
+        opened = []
+        renamed = []
+
+        def swap(name, flags, *args, dir_fd=None):
+            if isinstance(name, str) and name.endswith(".trashinfo"):
+                self.assertIsNotNone(dir_fd)
+                self.assertEqual(name, os.path.basename(name))
+                self.assertTrue(flags & os.O_NOFOLLOW)
+                self.assertTrue(flags & os.O_EXCL)
+                os.rename(shared, moved)
+                os.symlink(outside, shared)
+            opened.append((name, flags, dir_fd))
+            return real_open(name, flags, *args, dir_fd=dir_fd)
+
+        def rename(src, dst, *, src_dir_fd, dst_dir_fd):
+            self.assertEqual(src, os.path.basename(src))
+            self.assertEqual(dst, os.path.basename(dst))
+            renamed.append(tuple(os.readlink("/proc/self/fd/%d" % fd) for fd in (src_dir_fd, dst_dir_fd)))
+            real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+        with mock.patch.object(engine.os, "open", side_effect=swap), \
+                mock.patch.object(engine, "rename_no_replace", side_effect=rename):
+            path, trashed = self.trash_on_volume(volume)
+            target, info = self.trash_paths(trashed)
+            self.assertEqual(read(target), "original")
+            self.assertIn("Path=original.txt\n", read(info))
+            self.assertTrue(self.put_back(path, trashed))
+        for name in (".Trash", uid, "files", "info"):
+            self.assertTrue(any(n == name and fd is not None and flags & os.O_NOFOLLOW and flags & os.O_DIRECTORY
+                                for n, flags, fd in opened), name)
+        files = os.path.join(moved, uid, "files")
+        self.assertEqual(renamed, [(volume, files), (files, volume)])
+        self.assertEqual(read(path), "original")
+        self.assertFalse(os.path.lexists(info))
+        for component in ("files", "info"):
+            self.assertEqual(os.listdir(os.path.join(outside, uid, component)), [])
 
 class PlaceTests(unittest.TestCase):
     """Putting a restored copy in place without ever replacing anything,
